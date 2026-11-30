@@ -95,7 +95,7 @@ You can also generate new bindings at build-time, using the `bindgen` feature:
 cargo build --features bindgen
 ```
 
-[zstd]: https://github.com/facebook/zstd
+[zstd]: https://github.com/meta/zstd
 [libzstd-rs-sys]: https://github.com/trifectatechfoundation/libzstd-rs-sys
 [zstd-rs]: https://github.com/gyscos/zstd-rs
 [zstd-safe]: https://github.com/gyscos/zstd-rs/tree/main/zstd-safe

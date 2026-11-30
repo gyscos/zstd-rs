@@ -261,7 +261,7 @@ This implementation is largely inspired by bozaro's [lz4-rs].
   the BSD-2-Clause license.
 * This zstd-rs binding library is under a [BSD-3-Clause](LICENSE) license.
 
-[zstd]: https://github.com/facebook/zstd
+[zstd]: https://github.com/meta/zstd
 [lz4-rs]: https://github.com/bozaro/lz4-rs
 [cargo-edit]: https://github.com/killercup/cargo-edit#cargo-add
 [doc]: https://docs.rs/zstd

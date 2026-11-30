@@ -4,7 +4,7 @@
 #![no_std]
 //! Low-level bindings to the [zstd] library.
 //!
-//! [zstd]: https://facebook.github.io/zstd/
+//! [zstd]: https://meta.github.io/zstd/
 
 #[cfg(target_family = "wasm")]
 extern crate alloc;

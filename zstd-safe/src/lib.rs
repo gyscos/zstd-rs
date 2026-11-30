@@ -12,8 +12,8 @@
 //! Check the [source documentation][doc] for more information on their
 //! behaviour.
 //!
-//! [doc]: https://facebook.github.io/zstd/zstd_manual.html
-//! [zstd-c]: https://facebook.github.io/zstd/
+//! [doc]: https://meta.github.io/zstd/zstd_manual.html
+//! [zstd-c]: https://meta.github.io/zstd/
 //!
 //! Features denoted as experimental in the C library are hidden behind an
 //! `experimental` feature.

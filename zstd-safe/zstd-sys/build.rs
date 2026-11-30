@@ -418,7 +418,7 @@ fn compile_zstd() {
     config.define("ZDICTLIB_VISIBILITY", Some(""));
     config.define("ZSTDERRORLIB_VISIBILITY", Some(""));
 
-    // https://github.com/facebook/zstd/blob/d69d08ed6c83563b57d98132e1e3f2487880781e/lib/common/debug.h#L60
+    // https://github.com/meta/zstd/blob/d69d08ed6c83563b57d98132e1e3f2487880781e/lib/common/debug.h#L60
     /* recommended values for DEBUGLEVEL :
      * 0 : release mode, no debug, all run-time checks disabled
      * 1 : enables assert() only, no display

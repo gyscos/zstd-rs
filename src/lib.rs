@@ -40,7 +40,7 @@
 //!
 //! See the [readme] for more about the build-related ones.
 //!
-//! [zstd]: https://github.com/facebook/zstd
+//! [zstd]: https://github.com/meta/zstd
 //! [readme]: https://github.com/gyscos/zstd-rs#cargo-features
 //! [libzstd-rs-sys]: https://github.com/trifectatechfoundation/libzstd-rs-sys
 #![deny(missing_docs)]

@@ -175,6 +175,48 @@ fn test_incomplete_frame() {
 }
 
 #[test]
+fn test_decode_all_reads_the_end_of_its_source_once() {
+    use super::copy_decode;
+
+    // A source that goes on after it reported its end, the way a terminal
+    // or a message-oriented socket does.
+    struct Resuming<'a> {
+        ended: bool,
+        next: &'a [u8],
+    }
+
+    impl io::Read for Resuming<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.ended {
+                self.ended = true;
+                return Ok(0);
+            }
+            self.next.read(buf)
+        }
+    }
+
+    let frame = encode_all(&b"next"[..], 1).unwrap();
+
+    // An empty source is an error, the same one from both functions, and
+    // what follows its end is left for the next call.
+    let mut source = Resuming {
+        ended: false,
+        next: &frame,
+    };
+    let expected = copy_decode(&mut source, io::sink()).unwrap_err();
+    assert_eq!(decode_all(&mut source).unwrap(), b"next");
+
+    let mut source = Resuming {
+        ended: false,
+        next: &frame,
+    };
+    let error = decode_all(&mut source).unwrap_err();
+    assert_eq!(error.kind(), expected.kind());
+    assert_eq!(error.to_string(), expected.to_string());
+    assert_eq!(decode_all(&mut source).unwrap(), b"next");
+}
+
+#[test]
 fn test_cli_compatibility() {
     let input = include_bytes!("../../assets/example.txt.zst");
 
@@ -317,6 +359,27 @@ fn test_compress_sized() {
     let long = data.repeat(1 + (128 << 10) / data.len());
     let streamed = super::encode_all(&long[..], 3).unwrap();
     assert_eq!(super::decompressed_size(&streamed), None);
+}
+
+#[test]
+fn test_decompressed_size_is_only_a_claim() {
+    // A frame header and nothing else, which says 2^50 bytes are coming.
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
+    frame.extend_from_slice(&(1u64 << 50).to_le_bytes());
+
+    // There is nothing to check the header against, so that is the answer.
+    let size = super::decompressed_size(&frame).unwrap();
+    assert_eq!(size, 1 << 50);
+
+    // Reserving within a cap, as the documentation of decompressed_size
+    // does, leaves this to fail like any other bad frame. Reserving the
+    // claim itself would abort instead.
+    const MAX_RESERVED: u64 = 32 << 20;
+    let mut output = Vec::with_capacity(size.min(MAX_RESERVED) as usize);
+    assert!(super::copy_decode(&frame[..], &mut output).is_err());
+
+    // decode_all reserves for itself, and gets there the same way.
+    assert!(super::decode_all(&frame[..]).is_err());
 }
 
 /// encode_all and copy_encode record the size of a source shorter than what

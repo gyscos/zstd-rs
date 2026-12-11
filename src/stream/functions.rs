@@ -27,14 +27,21 @@ const MAX_RESERVED: usize = 32 * 1024 * 1024;
 /// frame does not record its content size - which is normal for anything
 /// produced by a streaming compressor that was not told the size in advance.
 ///
-/// This is the size to reserve when decompressing into your own buffer:
+/// The size is only what the frame header claims: a few bytes of input can
+/// claim any size. For data you do not trust, cap it before you reserve it
+/// (`Vec::with_capacity` aborts the process when the allocation fails).
+/// Within such a cap, this is the size to reserve when decompressing into
+/// your own buffer:
 ///
 /// ```
 /// # fn main() -> std::io::Result<()> {
 /// let frame = zstd::encode_all(&b"some data"[..], 3)?;
 ///
+/// // Past this, the output grows as it is decoded.
+/// const MAX_RESERVED: u64 = 32 << 20;
+///
 /// let mut output = match zstd::decompressed_size(&frame) {
-///     Some(size) => Vec::with_capacity(size as usize),
+///     Some(size) => Vec::with_capacity(size.min(MAX_RESERVED) as usize),
 ///     None => Vec::new(),
 /// };
 /// zstd::stream::copy_decode(&frame[..], &mut output)?;
@@ -55,12 +62,24 @@ pub fn decompressed_size(data: &[u8]) -> Option<u64> {
 /// so prefer this to driving a `Decoder` into a `Vec::new()` yourself. If you
 /// are decompressing into a buffer you own, [`decompressed_size()`] gives you
 /// the same number.
+/// As that number is only what the frame claims, at most 32 MiB are
+/// reserved up front: a larger output grows as it is decoded.
 pub fn decode_all<R: io::Read>(source: R) -> io::Result<Vec<u8>> {
     // Peek at the frame header - `fill_buf` does not consume it - so the
     // output can be sized before we start.
     let mut source =
         io::BufReader::with_capacity(zstd_safe::DCtx::in_size(), source);
-    let reserve = decompressed_size(source.fill_buf()?)
+    let header = source.fill_buf()?;
+    if header.is_empty() {
+        // The source ended before its first byte. Past its end, a source
+        // should not be read again (see `copy_encode`), and the decoder would
+        // do just that, as the buffer it is given is still empty. Give it an
+        // empty source instead, for the same result without the second read.
+        let mut result = Vec::new();
+        copy_decode(io::empty(), &mut result)?;
+        return Ok(result);
+    }
+    let reserve = decompressed_size(header)
         .unwrap_or(0)
         .min(MAX_RESERVED as u64) as usize;
 

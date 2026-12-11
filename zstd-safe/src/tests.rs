@@ -1397,6 +1397,68 @@ fn test_failed_multithreaded_job_found_by_compress2() {
     cctx.compress2(&mut buffer, b"hello").unwrap();
 }
 
+/// From zstd 1.6.0 on, a source of the wrong size is refused on the calling
+/// thread whichever call notices it: no job failed, so the workers stay
+/// usable, also when the frame had already taken input for them.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_wrong_pledged_size_after_jobs() {
+    use zstd_safe::zstd_sys::ZSTD_EndDirective::{
+        ZSTD_e_continue, ZSTD_e_end,
+    };
+    use zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer};
+
+    if !refuses_unpledged_input() {
+        return;
+    }
+    let data = words(4 << 20, 2);
+    let (head, tail) = data.split_at(2 << 20);
+    let mut cctx = CCtx::create();
+    cctx.set_parameter(CParameter::NbWorkers(2)).unwrap();
+    cctx.set_parameter(CParameter::JobSize(1 << 20)).unwrap();
+    let mut compressed =
+        Vec::with_capacity(zstd_safe::compress_bound(data.len()));
+    // The frame is ended after one byte, before zstd made any job. Then,
+    // with jobs handed out, it is ended too early, and given too much.
+    let wrong: [(&[u8], &[u8], _); 3] = [
+        (&head[..1], &[], ZSTD_e_end),
+        (head, &[], ZSTD_e_end),
+        (head, tail, ZSTD_e_continue),
+    ];
+    for (start, rest, end_op) in wrong {
+        cctx.set_pledged_src_size(Some(3 << 20)).unwrap();
+        compressed.clear();
+        let mut output = OutBuffer::around(&mut compressed);
+        let mut input = InBuffer::around(start);
+        while input.pos() < start.len() {
+            cctx.compress_stream2(&mut output, &mut input, ZSTD_e_continue)
+                .unwrap();
+        }
+        let code = cctx
+            .compress_stream2(&mut output, &mut InBuffer::around(rest), end_op)
+            .unwrap_err();
+        assert!(zstd_safe::is_error_kind(
+            code,
+            zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_srcSize_wrong
+        ));
+        // The frame is lost, and still in progress until a reset.
+        assert_eq!(cctx.end_stream(&mut output), Err(code));
+        assert!(cctx.set_parameter(CParameter::NbWorkers(4)).is_err());
+        cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
+
+        // The workers take the next frames.
+        cctx.set_parameter(CParameter::NbWorkers(4)).unwrap();
+        assert_eq!(cctx.frame_workers(), 4);
+        compressed.clear();
+        cctx.compress2(&mut compressed, &data).unwrap();
+        for frame in [&compressed, &stream_frame(&mut cctx, &data)] {
+            let mut decompressed = Vec::with_capacity(data.len());
+            zstd_safe::decompress(&mut decompressed, frame).unwrap();
+            assert!(decompressed == data);
+        }
+    }
+}
+
 /// An error before any job was handed out leaves the workers usable.
 #[cfg(all(feature = "std", feature = "zstdmt"))]
 #[test]

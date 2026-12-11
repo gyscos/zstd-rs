@@ -1698,6 +1698,15 @@ impl<'a> CCtx<'a> {
                     self.3.last |= taken == given;
                 }
             }
+            // From 1.6.0 on, zstd refuses a source that does not match the
+            // pledged size on the calling thread, before it hands the input
+            // to a worker. No job failed then, and zstd left the frame as it
+            // was, with its jobs possibly still running. Ask zstd here too:
+            // the frame stays in progress (and poisoned), for the next reset
+            // to wait for it, see `drain()`.
+            Err(_) if self.3.jobs && !self.between_frames() => {
+                self.3.pending = true;
+            }
             // When a job failed, zstd waited for the others and reset the
             // session (refused directives never get that far, nor does an
             // output position past the buffer's end, which zstd would refuse
@@ -1872,14 +1881,16 @@ impl<'a> CCtx<'a> {
     /// is the same as `reset(SessionOnly)`. Waiting first compresses what was
     /// left of the frame's input as one more job, and throws the result away.
     ///
-    /// After a job failed on a worker thread (for instance because the frame
-    /// was given more than its pledged size), the context refuses any
-    /// frame that would use the workers while `NbWorkers` is set (a
-    /// streaming frame that reads borrowed data does not), and setting
-    /// it again (with a `stage_wrong` error): zstd up to 1.5.7 can leave a
-    /// cleared job behind that the next multithreaded frame would hand to a
-    /// worker, which crashes. Create a new context then, or set `NbWorkers`
-    /// to 0.
+    /// After a job failed on a worker thread (for instance, with zstd up to
+    /// 1.5.7, because the frame was given more than its pledged size), the
+    /// context refuses any frame that would use the workers while
+    /// `NbWorkers` is set (a streaming frame that reads borrowed data does
+    /// not), and setting it again (with a `stage_wrong` error): zstd up to
+    /// 1.5.7 can leave a cleared job behind that the next multithreaded frame
+    /// would hand to a worker, which crashes. Create a new context then, or
+    /// set `NbWorkers` to 0. (From 1.6.0 on, zstd refuses a source of the
+    /// wrong size before any job fails: the frame is lost, and the context
+    /// stays usable once it is reset.)
     ///
     /// Once a `ZSTD_e_end` call took all of its input, a frame takes no more:
     /// that is refused with a `stage_wrong` error too, instead of the worker
@@ -1938,7 +1949,8 @@ impl<'a> CCtx<'a> {
     ///
     /// Like zstd, changing `NbWorkers` fails with a `stage_wrong` error while
     /// a frame is in progress, and so does setting it to a non-zero value
-    /// after a multithreaded call failed (see [`CCtx::wait_for_workers()`]).
+    /// after a job failed on a worker thread (see
+    /// [`CCtx::wait_for_workers()`]).
     /// `NbWorkers` and `StableOutBuffer` cannot be used together.
     ///
     /// Without the `zstdmt` feature, a non-zero `NbWorkers` fails with a

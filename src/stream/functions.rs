@@ -60,7 +60,17 @@ pub fn decode_all<R: io::Read>(source: R) -> io::Result<Vec<u8>> {
     // output can be sized before we start.
     let mut source =
         io::BufReader::with_capacity(zstd_safe::DCtx::in_size(), source);
-    let reserve = decompressed_size(source.fill_buf()?)
+    let header = source.fill_buf()?;
+    if header.is_empty() {
+        // The source ended before its first byte. Past its end, a source
+        // should not be read again (see `copy_encode`), and the decoder would
+        // do just that, as the buffer it is given is still empty. Give it an
+        // empty source instead, for the same result without the second read.
+        let mut result = Vec::new();
+        copy_decode(io::empty(), &mut result)?;
+        return Ok(result);
+    }
+    let reserve = decompressed_size(header)
         .unwrap_or(0)
         .min(MAX_RESERVED as u64) as usize;
 

@@ -240,6 +240,29 @@ fn test_drop_unfinished_multithreaded_encoder() {
     }
 }
 
+/// A flush (or an empty write) before the first byte starts the frame: with
+/// or without worker threads, finishing it then reports that the pledged
+/// size was not met.
+#[cfg(feature = "zstdmt")]
+#[test]
+fn test_pledged_size_checked_after_a_flush_without_input() {
+    for workers in [0, 2] {
+        for size in [1000, 1_000_000] {
+            for flush in [false, true] {
+                let mut encoder = Encoder::new(Vec::new(), 3).unwrap();
+                encoder.multithread(workers).unwrap();
+                encoder.set_pledged_src_size(Some(size)).unwrap();
+                if flush {
+                    encoder.flush().unwrap();
+                } else {
+                    assert_eq!(encoder.write(&[]).unwrap(), 0);
+                }
+                encoder.finish().unwrap_err();
+            }
+        }
+    }
+}
+
 /// Test that a flush between two attempts at finishing does not complete the
 /// frame behind the back of `do_finish()`, which would then write another.
 #[test]

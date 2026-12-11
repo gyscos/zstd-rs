@@ -78,3 +78,19 @@ fn test_read_to_end_leaves_no_padding_on_error() {
         "padding leaked into the output"
     );
 }
+
+/// The first read starts the frame before it asks the source for anything:
+/// with or without worker threads, a source that ends there is then reported
+/// as shorter than the pledged size.
+#[cfg(feature = "zstdmt")]
+#[test]
+fn test_pledged_size_checked_on_an_empty_source() {
+    for workers in [0, 2] {
+        for size in [1000, 1_000_000] {
+            let mut encoder = Encoder::new(&[][..], 3).unwrap();
+            encoder.multithread(workers).unwrap();
+            encoder.set_pledged_src_size(Some(size)).unwrap();
+            encoder.read_to_end(&mut Vec::new()).unwrap_err();
+        }
+    }
+}

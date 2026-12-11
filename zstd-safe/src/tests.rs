@@ -1255,6 +1255,75 @@ fn test_empty_multithreaded_frame() {
     assert_eq!(zstd_safe::decompress(&mut decompressed, &buffer), Ok(0));
 }
 
+/// A frame that was pledged a size is held to it from the first call on,
+/// also when that call brings no input and `NbWorkers` is set: the
+/// `ZSTD_e_end` that follows must not be the call that starts the frame, or
+/// zstd takes the size of its input in place of the pledged one.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_pledged_size_of_a_frame_started_without_input() {
+    use zstd_safe::zstd_sys::ZSTD_EndDirective::{
+        ZSTD_e_continue, ZSTD_e_end, ZSTD_e_flush,
+    };
+    use zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_srcSize_wrong;
+    use zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, ResetDirective};
+
+    let data = words(1 << 20, 2);
+    let mut compressed =
+        Vec::with_capacity(zstd_safe::compress_bound(data.len()));
+    let mut decompressed = Vec::with_capacity(data.len());
+    for workers in [0, 2] {
+        let mut cctx = CCtx::create();
+        cctx.set_parameter(CParameter::NbWorkers(workers)).unwrap();
+        for start in [ZSTD_e_continue, ZSTD_e_flush] {
+            // The frame is ended with less than was pledged (nothing at
+            // all), or with more.
+            for (pledged, given) in [(data.len(), 0), (1000, 0), (0, 1000)] {
+                cctx.set_pledged_src_size(Some(pledged as u64)).unwrap();
+                compressed.clear();
+                let mut output = OutBuffer::around(&mut compressed);
+                let mut input = InBuffer::around(&[]);
+                cctx.compress_stream2(&mut output, &mut input, start)
+                    .unwrap();
+                let mut input = InBuffer::around(&data[..given]);
+                let code = cctx
+                    .compress_stream2(&mut output, &mut input, ZSTD_e_end)
+                    .unwrap_err();
+                assert!(zstd_safe::is_error_kind(
+                    code,
+                    ZSTD_error_srcSize_wrong
+                ));
+                // The frame is lost, as it is without workers.
+                assert_eq!(cctx.end_stream(&mut output), Err(code));
+                cctx.reset(ResetDirective::SessionOnly).unwrap();
+            }
+
+            // With the size that was pledged, the frame is compressed.
+            for size in [data.len(), 1000, 0] {
+                cctx.set_pledged_src_size(Some(size as u64)).unwrap();
+                compressed.clear();
+                let mut output = OutBuffer::around(&mut compressed);
+                let mut input = InBuffer::around(&[]);
+                cctx.compress_stream2(&mut output, &mut input, start)
+                    .unwrap();
+                let mut input = InBuffer::around(&data[..size]);
+                while cctx
+                    .compress_stream2(&mut output, &mut input, ZSTD_e_end)
+                    .unwrap()
+                    != 0
+                {}
+                assert_eq!(
+                    zstd_safe::get_frame_content_size(&compressed).unwrap(),
+                    Some(size as u64)
+                );
+                decompressed.clear();
+                zstd_safe::decompress(&mut decompressed, &compressed).unwrap();
+                assert!(decompressed == data[..size]);
+            }
+        }
+    }
+}
+
 /// zstd resets the session without waiting for the jobs when a frame it was
 /// asked to end is given more input: that is refused first.
 #[cfg(all(feature = "std", feature = "zstdmt"))]
@@ -2251,18 +2320,19 @@ fn test_compress2_tracks_its_frame_before_write_buf_panics() {
 #[cfg(feature = "std")]
 #[test]
 fn test_pledged_size_dropped_with_the_session() {
+    use crate::Pledge;
     use zstd_safe::CCtx;
 
     let mut cctx = CCtx::create();
     cctx.set_pledged_src_size(Some(100)).unwrap();
-    assert!(cctx.3.pledged_short);
+    assert_eq!(cctx.3.pledge, Pledge::Short);
     let mut buffer = Vec::with_capacity(1024);
     cctx.compress2(&mut buffer, INPUT).unwrap();
-    assert!(!cctx.3.pledged_short);
+    assert_eq!(cctx.3.pledge, Pledge::Unknown);
 
     cctx.set_pledged_src_size(Some(100)).unwrap();
     cctx.init(1).unwrap();
-    assert!(!cctx.3.pledged_short);
+    assert_eq!(cctx.3.pledge, Pledge::Unknown);
 }
 
 /// zstd clamps `NbWorkers` to its bounds: the context counts the workers it

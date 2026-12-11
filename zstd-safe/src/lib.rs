@@ -117,6 +117,13 @@ const DST_SIZE_TOO_SMALL_ERROR: ErrorCode =
     (zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall as usize)
         .wrapping_neg();
 
+/// The error code zstd returns for a frame that does not have the size pledged
+/// for it (`-ZSTD_error_srcSize_wrong`), when that is decided on the Rust side
+/// (see `Workers::unfed`).
+const SRC_SIZE_WRONG_ERROR: ErrorCode =
+    (zstd_sys::ZSTD_ErrorCode::ZSTD_error_srcSize_wrong as usize)
+        .wrapping_neg();
+
 /// The largest frame zstd compresses on the calling thread when its size is
 /// known (`ZSTDMT_JOBSIZE_MIN` in zstd 1.5; older versions used larger
 /// values, which only makes this cautious).
@@ -384,8 +391,10 @@ struct Workers {
     /// job. It would hand any new input to a worker as a job after the last
     /// one, which waits forever, so that is refused here first.
     last: bool,
-    /// The size pledged for the next frame is short (see `short`).
-    pledged_short: bool,
+    /// The size pledged for the next frame. zstd only holds a frame to it
+    /// once the frame has started: one that starts with `ZSTD_e_end` takes
+    /// the size of its input instead, see `before_stream`.
+    pledge: Pledge,
     /// The `pending` frame is known to be compressed on the calling thread:
     /// its size is known (pledged, or given whole with `ZSTD_e_end`), and is
     /// short (zstd hands out no jobs for a frame of at most
@@ -394,6 +403,11 @@ struct Workers {
     /// The `pending` frame may have handed jobs to the worker threads: it
     /// took some input, and is not `short`.
     jobs: bool,
+    /// The `pending` frame was pledged a size, is not `short`, and has not
+    /// taken any input yet: ending it now is an error, which zstd
+    /// up to 1.5.7 would only find in the empty job it hands to a worker, see
+    /// `before_stream`.
+    unfed: bool,
     /// A job failed. zstd up to 1.5.7 can then keep a job it had prepared but
     /// not handed to a worker yet (`jobReady`), after clearing it: the next
     /// multithreaded frame hands that empty job to a worker, which crashes.
@@ -407,6 +421,27 @@ struct Workers {
     /// and the session was not ended since (`CCtx::end_blocks()`, or a failed
     /// block call), see `CCtx::start_blocks()`.
     blocks: bool,
+}
+
+/// A size pledged for the next frame, see `Workers::pledge`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pledge {
+    #[default]
+    Unknown,
+    /// At most `ZSTDMT_JOBSIZE_MIN`: the frame is `short`.
+    Short,
+    Long,
+}
+
+impl Pledge {
+    /// The pledge of a known size.
+    fn of(size: u64) -> Self {
+        if size <= ZSTDMT_JOBSIZE_MIN as u64 {
+            Pledge::Short
+        } else {
+            Pledge::Long
+        }
+    }
 }
 
 /// The `NbWorkers` zstd keeps when it accepts `value`: it clamps the value to
@@ -643,7 +678,7 @@ impl<'a> CCtx<'a> {
                     // it succeeds, having consumed the prefix, if any. When
                     // it fails, it stays mid-frame: make streaming calls wait
                     // for an explicit reset.
-                    self.3.pledged_short = false;
+                    self.3.pledge = Pledge::Unknown;
                     self.3.prefix_borrowed &= res.is_err();
                     self.2.clear();
                     self.2.record(res)
@@ -863,7 +898,7 @@ impl<'a> CCtx<'a> {
                     );
                 }
                 cctx.2.clear();
-                cctx.3.pledged_short = false;
+                cctx.3.pledge = Pledge::Unknown;
                 let old = Held::with_cdict(
                     self.old.cdict.take(),
                     self.old.borrowed_cdict.take(),
@@ -903,7 +938,7 @@ impl<'a> CCtx<'a> {
         self.drain();
         self.2.clear();
         // zstd drops the pledged size.
-        self.3.pledged_short = false;
+        self.3.pledge = Pledge::Unknown;
         // Safety: Just FFI
         let code = unsafe {
             zstd_sys::ZSTD_initCStream(self.0.as_ptr(), compression_level)
@@ -929,7 +964,7 @@ impl<'a> CCtx<'a> {
         self.end_blocks();
         self.drain();
         self.2.clear();
-        self.3.pledged_short = false;
+        self.3.pledge = Pledge::Unknown;
         // Safety: Just FFI
         let code = unsafe {
             zstd_sys::ZSTD_initCStream_srcSize(
@@ -940,9 +975,11 @@ impl<'a> CCtx<'a> {
         };
         let res = parse_code(code);
         if res.is_ok() {
-            // See `Workers::short`. Here, zstd takes 0 for an unknown size.
-            self.3.pledged_short = pledged_src_size != 0
-                && pledged_src_size <= ZSTDMT_JOBSIZE_MIN as u64;
+            // Here, zstd takes 0 for an unknown size.
+            self.3.pledge = match pledged_src_size {
+                0 | CONTENTSIZE_UNKNOWN => Pledge::Unknown,
+                size => Pledge::of(size),
+            };
             self.referenced(false, false, false, Held::default());
         }
         res
@@ -963,7 +1000,7 @@ impl<'a> CCtx<'a> {
         self.drain();
         self.2.clear();
         // zstd drops the pledged size.
-        self.3.pledged_short = false;
+        self.3.pledge = Pledge::Unknown;
         // Safety: Just FFI
         let code = unsafe {
             zstd_sys::ZSTD_initCStream_usingDict(
@@ -1038,7 +1075,7 @@ impl<'a> CCtx<'a> {
         self.drain();
         self.2.clear();
         // zstd drops the pledged size.
-        self.3.pledged_short = false;
+        self.3.pledge = Pledge::Unknown;
         // Safety: Just FFI
         let code = unsafe {
             zstd_sys::ZSTD_initCStream_usingCDict(
@@ -1580,7 +1617,18 @@ impl<'a> CCtx<'a> {
             {
                 return Some(Err(STAGE_WRONG_ERROR));
             }
-        } else if no_input && end_op != ZSTD_e_end {
+            if self.3.unfed && no_input && end_op == ZSTD_e_end {
+                // Ending, without any input, a frame that was pledged some.
+                // From 1.6.0 on, zstd refuses that on the calling thread.
+                // Up to 1.5.7, it would hand the empty job described below to
+                // a worker, for the job to fail there. Answer as zstd 1.6.0
+                // does instead: the frame is lost, until the next reset.
+                return Some(self.2.record(Err(SRC_SIZE_WRONG_ERROR)));
+            }
+        } else if no_input
+            && end_op != ZSTD_e_end
+            && self.3.pledge == Pledge::Unknown
+        {
             // Starting a frame with nothing in it. If it was then ended,
             // zstd up to 1.5.7 would hand an empty job to a worker, which its
             // own wait on errors (`ZSTDMT_waitForAllJobsCompleted`) takes for
@@ -1589,6 +1637,13 @@ impl<'a> CCtx<'a> {
             // have been written yet anyway. (A frame that starts with
             // `ZSTD_e_end` takes the size of its input, so an empty one is
             // compressed on the calling thread.)
+            //
+            // Not when a size was pledged: the `ZSTD_e_end` that then started
+            // the frame would have zstd take the size of its input in place
+            // of the pledged one, and the frame would never be checked
+            // against it. Such a frame starts now, as it does without
+            // workers. It cannot end with an empty job either: a short one
+            // is compressed on the calling thread, and any other is `unfed`.
             return Some(Ok(0));
         }
         None
@@ -1643,15 +1698,9 @@ impl<'a> CCtx<'a> {
         // failed call may not have: the prefix then stays counted.)
         self.3.prefix_borrowed &= res.is_err();
         // A pledged size is for the frame this call started or continued.
-        let pledged_short = core::mem::take(&mut self.3.pledged_short);
+        let pledge = core::mem::take(&mut self.3.pledge);
         if self.3.count != 0 {
-            self.track_frame_with_workers(
-                res,
-                end_op,
-                given,
-                taken,
-                pledged_short,
-            );
+            self.track_frame_with_workers(res, end_op, given, taken, pledge);
         }
     }
 
@@ -1663,7 +1712,7 @@ impl<'a> CCtx<'a> {
         end_op: zstd_sys::ZSTD_EndDirective,
         given: usize,
         taken: usize,
-        pledged_short: bool,
+        pledge: Pledge,
     ) {
         use zstd_sys::ZSTD_EndDirective::ZSTD_e_end;
         // From here on, frames are tracked even when they run on the calling
@@ -1674,9 +1723,11 @@ impl<'a> CCtx<'a> {
             self.3.short = if end_op == ZSTD_e_end {
                 given <= ZSTDMT_JOBSIZE_MIN
             } else {
-                pledged_short
+                pledge == Pledge::Short
             };
+            self.3.unfed = pledge != Pledge::Unknown && !self.3.short;
         }
+        self.3.unfed &= taken == 0;
         self.3.jobs |= self.3.requested && taken > 0 && !self.3.short;
         match res {
             Ok(0) if end_op == ZSTD_e_end => self.end_frame(),
@@ -1744,6 +1795,7 @@ impl<'a> CCtx<'a> {
         self.3.last = false;
         self.3.short = false;
         self.3.jobs = false;
+        self.3.unfed = false;
         self.3.frame_borrows = false;
     }
 
@@ -1931,7 +1983,7 @@ impl<'a> CCtx<'a> {
         });
         if res.is_ok() && reset.resets_session() {
             self.2.clear();
-            self.3.pledged_short = false;
+            self.3.pledge = Pledge::Unknown;
         }
         if res.is_ok() && !matches!(reset, ResetDirective::SessionOnly) {
             self.3.count = 0;
@@ -2146,11 +2198,10 @@ impl<'a> CCtx<'a> {
             )
         });
         if res.is_ok() {
-            // See `Workers::short`.
-            self.3.pledged_short = matches!(
-                pledged_src_size,
-                Some(size) if size <= ZSTDMT_JOBSIZE_MIN as u64
-            );
+            self.3.pledge = match pledged_src_size {
+                Some(size) if size != CONTENTSIZE_UNKNOWN => Pledge::of(size),
+                _ => Pledge::Unknown,
+            };
         }
         res
     }

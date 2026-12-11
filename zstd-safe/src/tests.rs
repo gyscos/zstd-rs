@@ -657,6 +657,51 @@ fn test_seekable_cstream_input_pos_out_of_bounds() {
     assert_eq!(out_buffer.pos(), 0);
 }
 
+/// A call that fails may have ended a frame whose last bytes the caller does
+/// not get, or have dropped the frames logged so far. Either way, what the
+/// stream would write next does not match the seek table it ends with.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_error_is_sticky() {
+    use crate::seekable::{Seekable, SeekableCStream};
+    use crate::{InBuffer, OutBuffer};
+
+    let mut buffer = [0u8; 512];
+    let mut output = OutBuffer::around(&mut buffer[..]);
+    let mut cstream = SeekableCStream::create();
+    cstream.init(3, true, 0).unwrap();
+    cstream
+        .compress_stream(&mut output, &mut InBuffer::around(&INPUT[..50]))
+        .unwrap();
+    assert_eq!(cstream.end_frame(&mut output), Ok(0));
+    cstream
+        .compress_stream(&mut output, &mut InBuffer::around(&INPUT[50..]))
+        .unwrap();
+
+    // This frame size is refused, but only once the first frame is no longer
+    // in the log, and with the second one still in progress.
+    let error = cstream.init(3, true, u32::MAX).unwrap_err();
+    let written = output.pos();
+    let mut input = InBuffer::around(INPUT);
+    assert_eq!(cstream.compress_stream(&mut output, &mut input), Err(error));
+    assert_eq!(cstream.end_frame(&mut output), Err(error));
+    assert_eq!(cstream.end_stream(&mut output), Err(error));
+    assert_eq!((input.pos(), output.pos()), (0, written));
+
+    // Until a new operation starts.
+    let mut output = OutBuffer::around(&mut buffer[..]);
+    cstream.init(3, true, 0).unwrap();
+    cstream.compress_stream(&mut output, &mut input).unwrap();
+    assert_eq!(cstream.end_stream(&mut output), Ok(0));
+
+    let mut seekable = Seekable::create();
+    seekable.init_buff(output.as_slice()).unwrap();
+    assert_eq!(seekable.num_frames(), 1);
+    let mut decoded = Vec::with_capacity(INPUT.len());
+    seekable.decompress_frame(&mut decoded, 0).unwrap();
+    assert_eq!(decoded, INPUT);
+}
+
 #[cfg(feature = "seekable")]
 fn check_seekable_decompression<F>(mut decompress: F)
 where

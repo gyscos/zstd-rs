@@ -50,6 +50,11 @@ fn compile_zstd_cmake() {
         config.define("CMAKE_VISIBILITY_INLINES_HIDDEN", "ON");
     }
 
+    let stack_probe_flags = stack_probe_flags();
+    for flag in &stack_probe_flags {
+        config.cflag(flag);
+    }
+
     // Feature flags the cc backend applies as plain preprocessor defines.
     if cfg!(feature = "debug") {
         config.cflag("-DDEBUGLEVEL=5");
@@ -93,6 +98,9 @@ fn compile_zstd_cmake() {
 
         if hide_symbols() && !target_is_msvc() {
             seekable.flag("-fvisibility=hidden");
+        }
+        for flag in &stack_probe_flags {
+            seekable.flag(flag);
         }
 
         let mut entries: Vec<_> = fs::read_dir("zstd/contrib/seekable_format")
@@ -360,6 +368,9 @@ fn compile_zstd() {
     config
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections");
+    for flag in stack_probe_flags() {
+        config.flag(flag);
+    }
     // The default RISC-V targets (riscv64gc) do not assume the vector
     // extension, and code using it would not run on CPUs without it: only use
     // it when the Rust code is built for it too.
@@ -461,6 +472,46 @@ fn compile_zstd() {
 /// up handing gcc-style flags to `cl.exe`, which warns on every file.
 fn target_is_msvc() -> bool {
     env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() == "msvc"
+}
+
+/// Flags that make the C compiler probe the stack in large frames.
+///
+/// A function with more than a page of locals can move the stack pointer past
+/// the guard page at the end of a thread's stack, and then write to whatever is
+/// mapped below it (often another thread's stack) instead of faulting. rustc
+/// probes the stack in Rust code for this reason; C compilers only do it when
+/// asked, and zstd's legacy decoders keep tables and contexts of 16 KB to
+/// 141 KB on the stack.
+///
+/// Windows and Apple toolchains probe by default, and wasm has no guard page.
+/// GCC on aarch64 assumes a 64 KiB guard unless told otherwise, while a
+/// thread's guard is often a single 4 KiB page.
+fn stack_probe_flags() -> Vec<&'static str> {
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_vendor =
+        env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
+    if env::var_os("CARGO_CFG_WINDOWS").is_some()
+        || target_vendor == "apple"
+        || target_arch.starts_with("wasm")
+    {
+        return Vec::new();
+    }
+
+    let mut build = cc::Build::new();
+    build.cargo_metadata(!cfg!(feature = "non-cargo"));
+    let flag = "-fstack-clash-protection";
+    if !build.is_flag_supported(flag).unwrap_or_default() {
+        return Vec::new();
+    }
+    let mut flags = vec![flag];
+    if target_arch == "aarch64"
+        && build
+            .try_get_compiler()
+            .map_or(false, |tool| tool.is_like_gnu())
+    {
+        flags.push("--param=stack-clash-protection-guard-size=12");
+    }
+    flags
 }
 
 /// Should the C library's symbols be hidden?

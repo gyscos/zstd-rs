@@ -48,7 +48,9 @@ pub fn compress(data: &[u8], level: i32) -> io::Result<Vec<u8>> {
 ///
 /// [`crate::decompressed_size()`] says how big the result will be, when the
 /// frame records it - there is no need to store the size alongside the data
-/// yourself.
+/// yourself. It is only what the frame claims, though: for data you do not
+/// trust, refuse a size larger than you are willing to allocate, or use
+/// [`decompress()`], which takes that limit as its `capacity`.
 ///
 /// Only as many bytes as returned at the start of `destination` are
 /// meaningful: zstd may overwrite the rest, even if it was zero-filled

@@ -86,6 +86,9 @@ one thing you have to supply yourself.
 
 On the way back, `decode_all` reads that header and sizes its output for you,
 and `decompressed_size` gives you the same number for a buffer of your own.
+That number is only what the header claims, and a few bytes of input can claim
+any size: for data you do not trust, cap it before you reserve it. `decode_all`
+reserves at most 32 MiB up front, and grows its output from there.
 
 ## Matching the C library
 

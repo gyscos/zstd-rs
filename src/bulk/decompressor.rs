@@ -89,7 +89,10 @@ impl<'a> Decompressor<'a> {
     ///
     /// [`crate::decompressed_size()`] says how big the result will be, when
     /// the frame records it - there is no need to keep the size alongside the
-    /// data yourself.
+    /// data yourself. It is only what the frame claims, though: for data you
+    /// do not trust, refuse a size larger than you are willing to allocate, or
+    /// use [`Decompressor::decompress`], which takes that limit as its
+    /// `capacity`.
     ///
     /// Only as many bytes as returned at the start of `destination` are
     /// meaningful: zstd may overwrite the rest, even if it was zero-filled
@@ -171,6 +174,10 @@ impl<'a> Decompressor<'a> {
     /// This can be used to pre-allocate enough capacity for `decompress_to_buffer`
     /// and is used by `decompress` to ensure that it does not over-allocate if
     /// you supply a large `capacity`.
+    ///
+    /// The bound is only what the frame headers claim, and a few bytes of
+    /// input can claim any size: for data you do not trust, cap it before
+    /// allocating that much.
     ///
     /// Returns `None` if the size cannot be determined, or does not fit a
     /// `usize`. That happens when the frame does not record its decompressed

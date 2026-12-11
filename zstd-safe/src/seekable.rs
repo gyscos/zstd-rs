@@ -38,7 +38,15 @@ impl core::fmt::Display for FrameIndexTooLargeError {
 ///
 /// Streaming objects are reusable to avoid allocation and deallocation,
 /// to start a new compression operation call `init()`.
-pub struct SeekableCStream(NonNull<zstd_sys::ZSTD_seekable_CStream>);
+///
+/// Once an operation fails, the stream refuses to carry on, and hands the same
+/// error back until `init()` starts a new one.
+// A call that fails may have written to the output first, and counted these
+// bytes as part of the frame: `ZSTD_seekable_endFrame()` ends the frame, and
+// only then fails to log it. The position of the output is put back for a
+// failed call, so the bytes are lost, and the frames that follow would not be
+// where the seek table says. Hence the `Poison`.
+pub struct SeekableCStream(NonNull<zstd_sys::ZSTD_seekable_CStream>, Poison);
 
 // Safety: the stream is an owned heap allocation with no thread-local state,
 // and every method that advances it takes `&mut self`.
@@ -57,9 +65,10 @@ impl SeekableCStream {
     /// Returns `None` if zstd returns a NULL pointer - may happen if allocation fails.
     pub fn try_create() -> Option<Self> {
         // Safety: Just FFI
-        Some(SeekableCStream(NonNull::new(unsafe {
-            zstd_sys::ZSTD_seekable_createCStream()
-        })?))
+        Some(SeekableCStream(
+            NonNull::new(unsafe { zstd_sys::ZSTD_seekable_createCStream() })?,
+            Poison::default(),
+        ))
     }
 
     /// Creates a new `SeekableCStream`.
@@ -101,7 +110,10 @@ impl SeekableCStream {
                 max_frame_size,
             )
         };
-        parse_code(code)
+        // Only the last initialization counts: a failed one has already
+        // dropped the frames logged so far, but not the frame in progress.
+        self.1.clear();
+        self.1.record(parse_code(code))
     }
 
     /// Wraps the `ZSTD_seekable_compressStream()` function.
@@ -118,6 +130,7 @@ impl SeekableCStream {
         output: &mut OutBuffer<'_, C>,
         input: &mut InBuffer<'_>,
     ) -> SafeResult {
+        self.1.guard()?;
         let mut output = output.wrap();
         let mut input = input.wrap();
         // Safety: Just FFI
@@ -129,7 +142,7 @@ impl SeekableCStream {
             )
         };
         let res = output.check(parse_code(code));
-        input.check(res)
+        self.1.record(input.check(res))
     }
 
     /// Wraps the `ZSTD_seekable_endFrame()` function.
@@ -139,6 +152,7 @@ impl SeekableCStream {
         &mut self,
         output: &mut OutBuffer<'_, C>,
     ) -> SafeResult {
+        self.1.guard()?;
         let mut output = output.wrap();
         // Safety: Just FFI
         let code = unsafe {
@@ -147,7 +161,7 @@ impl SeekableCStream {
                 ptr_mut(&mut output),
             )
         };
-        output.check(parse_code(code))
+        self.1.record(output.check(parse_code(code)))
     }
 
     /// Wraps the `ZSTD_seekable_endStream()` function.
@@ -162,6 +176,7 @@ impl SeekableCStream {
         &mut self,
         output: &mut OutBuffer<'_, C>,
     ) -> SafeResult {
+        self.1.guard()?;
         let mut output = output.wrap();
         // Safety: Just FFI
         let code = unsafe {
@@ -170,7 +185,7 @@ impl SeekableCStream {
                 ptr_mut(&mut output),
             )
         };
-        output.check(parse_code(code))
+        self.1.record(output.check(parse_code(code)))
     }
 }
 

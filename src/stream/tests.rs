@@ -361,6 +361,27 @@ fn test_compress_sized() {
     assert_eq!(super::decompressed_size(&streamed), None);
 }
 
+#[test]
+fn test_decompressed_size_is_only_a_claim() {
+    // A frame header and nothing else, which says 2^50 bytes are coming.
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
+    frame.extend_from_slice(&(1u64 << 50).to_le_bytes());
+
+    // There is nothing to check the header against, so that is the answer.
+    let size = super::decompressed_size(&frame).unwrap();
+    assert_eq!(size, 1 << 50);
+
+    // Reserving within a cap, as the documentation of decompressed_size
+    // does, leaves this to fail like any other bad frame. Reserving the
+    // claim itself would abort instead.
+    const MAX_RESERVED: u64 = 32 << 20;
+    let mut output = Vec::with_capacity(size.min(MAX_RESERVED) as usize);
+    assert!(super::copy_decode(&frame[..], &mut output).is_err());
+
+    // decode_all reserves for itself, and gets there the same way.
+    assert!(super::decode_all(&frame[..]).is_err());
+}
+
 /// encode_all and copy_encode record the size of a source shorter than what
 /// they buffer in one go, whichever way the source hands it out.
 #[test]

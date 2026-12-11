@@ -4239,6 +4239,9 @@ pub fn find_frame_compressed_size(src: &[u8]) -> SafeResult {
 /// * `Err(ContentSizeError)` if `src` is too small of a prefix, or if it appears corrupted.
 /// * `Ok(None)` if the frame does not include a content size.
 /// * `Ok(Some(content_size_in_bytes))` otherwise.
+///
+/// The size is only what the header claims, and a few bytes can claim any
+/// size: when `src` is not trusted, cap it before allocating that much.
 pub fn get_frame_content_size(
     src: &[u8],
 ) -> Result<Option<u64>, ContentSizeError> {
@@ -4317,6 +4320,9 @@ fn parse_frame_header(
 /// Wraps the `ZSTD_findDecompressedSize()` function.
 ///
 /// `src` should be exactly a sequence of ZSTD frames.
+///
+/// As with [`get_frame_content_size()`], the total is only what the headers
+/// claim: when `src` is not trusted, cap it before allocating that much.
 #[cfg(feature = "experimental")]
 #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "experimental")))]
 pub fn find_decompressed_size(

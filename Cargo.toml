@@ -23,7 +23,7 @@ zstd-safe = { path = "zstd-safe", version = "8.4.0", default-features = false, f
 clap = {version = "4.0", features=["derive"]}
 humansize = "2.0"
 partial-io = "0.5"
-walkdir = "2.2"
+walkdir = "3.0"
 
 [features]
 default = ["legacy", "arrays", "zdict_builder"]

@@ -2476,7 +2476,6 @@ impl<'a> DCtx<'a> {
     /// `write_from`: that is the caller's code, which may panic afterwards.
     #[inline]
     fn finish_one_shot(&mut self, res: SafeResult) -> SafeResult {
-        self.3.blocks = false;
         if self.3.streamed || self.2.guard().is_err() {
             self.reset_after_one_shot(res)
         } else {
@@ -2506,6 +2505,7 @@ impl<'a> DCtx<'a> {
         dst: &mut C,
         src: &[u8],
     ) -> SafeResult {
+        self.end_blocks();
         unsafe {
             dst.write_from(|buffer, capacity| {
                 let res = parse_code(zstd_sys::ZSTD_decompressDCtx(
@@ -2539,6 +2539,7 @@ impl<'a> DCtx<'a> {
         src: &[u8],
         dict: &[u8],
     ) -> SafeResult {
+        self.end_blocks();
         unsafe {
             dst.write_from(|buffer, capacity| {
                 let res = parse_code(zstd_sys::ZSTD_decompress_usingDict(
@@ -2571,6 +2572,7 @@ impl<'a> DCtx<'a> {
         src: &[u8],
         ddict: &DDict<'_>,
     ) -> SafeResult {
+        self.end_blocks();
         unsafe {
             dst.write_from(|buffer, capacity| {
                 let res = parse_code(zstd_sys::ZSTD_decompress_usingDDict(
@@ -2594,6 +2596,7 @@ impl<'a> DCtx<'a> {
     ///
     /// Wraps the `ZSTD_initCStream()` function.
     pub fn init(&mut self) -> SafeResult {
+        self.end_blocks();
         self.2.clear();
         let code = unsafe { zstd_sys::ZSTD_initDStream(self.0.as_ptr()) };
         self.2.record(parse_code(code))
@@ -2604,6 +2607,7 @@ impl<'a> DCtx<'a> {
     #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "experimental")))]
     #[deprecated(note = "Use reset and load_dictionary instead.")]
     pub fn init_using_dict(&mut self, dict: &[u8]) -> SafeResult {
+        self.end_blocks();
         self.2.clear();
         let code = unsafe {
             zstd_sys::ZSTD_initDStream_usingDict(
@@ -2635,6 +2639,7 @@ impl<'a> DCtx<'a> {
     where
         'b: 'a,
     {
+        self.end_blocks();
         self.2.clear();
         // Safety: Just FFI
         let code = unsafe {
@@ -2660,7 +2665,7 @@ impl<'a> DCtx<'a> {
             self.3.streamed = false;
             // So that a decoder can start a new block session where its
             // encoder did (`CCtx::compress_block`).
-            self.3.blocks = false;
+            self.end_blocks();
         }
         res
     }
@@ -2840,7 +2845,7 @@ impl<'a> DCtx<'a> {
     ) -> SafeResult {
         self.2.guard()?;
         self.3.streamed = true;
-        self.3.blocks = false;
+        self.end_blocks();
         let mut output = output.wrap();
         let mut input = input.wrap();
         let code = unsafe {
@@ -2871,6 +2876,20 @@ impl<'a> DCtx<'a> {
     /// Wraps the `ZSTD_sizeof_DCtx()` function.
     pub fn sizeof(&self) -> usize {
         unsafe { zstd_sys::ZSTD_sizeof_DCtx(self.0.as_ptr()) }
+    }
+
+    /// Ends the block session, if any, see `DState::blocks`: the next block
+    /// call starts a new one, with an empty history (`start_blocks`).
+    ///
+    /// Called by every method that resets the session (`reset`, and the
+    /// `init` ones, which zstd.h has start with a session reset) or decodes
+    /// otherwise than by blocks. The one-shot calls do it before
+    /// `write_from`, which runs the caller's code and may panic before zstd
+    /// does. The caller may release the buffers of the session once these
+    /// return, so nothing may carry it on.
+    #[inline]
+    fn end_blocks(&mut self) {
+        self.3.blocks = false;
     }
 
     /// Starts a block session, unless the last call that decoded anything
@@ -2904,11 +2923,12 @@ impl<'a> DCtx<'a> {
     ///
     /// The first block call (`decompress_block` or `insert_block`) on this
     /// context, or the first one after any other decoding call (a one-shot
-    /// call, or `decompress_stream`) or a session reset (`reset`), starts a
-    /// new block session, with an empty history: blocks are only decoded
-    /// against the blocks of the same session, which has to start where the
-    /// encoder's did (see [`CCtx::compress_block()`]). Starting one abandons
-    /// the stream in progress, if any.
+    /// call, or `decompress_stream`) or a session reset (`reset`, or one of
+    /// the `init` methods), starts a new block session, with an empty
+    /// history: blocks are only decoded against the blocks of the same
+    /// session, which has to start where the encoder's did (see
+    /// [`CCtx::compress_block()`]). Starting one abandons the stream in
+    /// progress, if any.
     ///
     /// A call that fails ends the session too, and poisons the context, as a
     /// failed streaming call does: block and streaming calls then return that
@@ -2947,7 +2967,7 @@ impl<'a> DCtx<'a> {
                 // behind: refuse to carry on until the caller resets the
                 // context, which starts a new session.
                 if res.is_err() {
-                    self.3.blocks = false;
+                    self.end_blocks();
                 }
                 self.2.record(res)
             })

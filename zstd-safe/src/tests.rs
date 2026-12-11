@@ -3285,6 +3285,95 @@ fn test_block_api_decodes_against_its_own_session_only() {
     assert!(out[text.len()..] == runs[..]);
 }
 
+// The `init` methods start with a session reset, and a one-shot call ends
+// the block session even when its destination panics before zstd runs: the
+// next block starts a new session, rather than carry on one whose buffers
+// the caller may have released since.
+#[cfg(all(feature = "std", feature = "experimental"))]
+#[test]
+#[allow(deprecated)] // Exercises the deprecated block API.
+fn test_dctx_init_and_one_shot_end_the_block_session() {
+    use crate::{CCtx, DCtx, DDict};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let text = &LONG_CONTENT.as_bytes()[..4096];
+    // The second block repeats the first, and so refers to it.
+    let blocks = compress_blocks(None, &[text, text]);
+    let dict = noise(2048);
+    let ddict = DDict::create(&dict);
+    #[derive(Debug)]
+    enum SessionEnd {
+        Init,
+        InitUsingDict,
+        InitUsingDDict,
+        PanickingOneShot,
+    }
+    for case in [
+        SessionEnd::Init,
+        SessionEnd::InitUsingDict,
+        SessionEnd::InitUsingDDict,
+        SessionEnd::PanickingOneShot,
+    ] {
+        let mut out = std::vec![0u8; 2 * text.len()];
+        let (first, second) = out.split_at_mut(text.len());
+        let mut dctx = DCtx::create();
+        assert_eq!(
+            unsafe { dctx.decompress_block(first, &blocks[0]) },
+            Ok(text.len()),
+            "{:?}",
+            case
+        );
+        match case {
+            SessionEnd::Init => assert!(dctx.init().is_ok()),
+            SessionEnd::InitUsingDict => {
+                assert!(dctx.init_using_dict(&dict).is_ok())
+            }
+            SessionEnd::InitUsingDDict => {
+                assert!(dctx.init_using_ddict(&ddict).is_ok())
+            }
+            SessionEnd::PanickingOneShot => {
+                // A cursor past the end of its buffer panics in `write_from`.
+                let mut dst = std::io::Cursor::new(std::vec![0u8; 1]);
+                dst.set_position(2);
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    dctx.decompress(&mut dst, b"")
+                }));
+                assert!(res.is_err(), "{:?}", case);
+            }
+        }
+        // The first block is not part of this session: it must fail, rather
+        // than read it.
+        let res = unsafe { dctx.decompress_block(second, &blocks[1]) };
+        assert!(res.is_err(), "{:?}: {:?}", case, res);
+    }
+
+    // An encoder and a decoder that both call `init` between two blocks
+    // stay in step, as with `reset`.
+    let mut runs = std::vec![b'a'; 3000];
+    runs.extend_from_slice(&text[..200]);
+    runs.extend(std::vec![b'b'; 3000]);
+    let mut cctx = CCtx::create();
+    let mut first_block = Vec::with_capacity(8 << 10);
+    unsafe { cctx.compress_block(&mut first_block, text) }.unwrap();
+    cctx.init(3).unwrap();
+    let mut second_block = Vec::with_capacity(8 << 10);
+    unsafe { cctx.compress_block(&mut second_block, &runs) }.unwrap();
+    let mut dctx = DCtx::create();
+    let mut out = std::vec![0u8; text.len() + runs.len()];
+    let (first, second) = out.split_at_mut(text.len());
+    assert_eq!(
+        unsafe { dctx.decompress_block(first, &first_block) },
+        Ok(text.len())
+    );
+    dctx.init().unwrap();
+    assert_eq!(
+        unsafe { dctx.decompress_block(second, &second_block) },
+        Ok(runs.len())
+    );
+    assert!(&out[..text.len()] == text);
+    assert!(out[text.len()..] == runs[..]);
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn test_get_frame_header() {

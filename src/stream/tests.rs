@@ -175,6 +175,48 @@ fn test_incomplete_frame() {
 }
 
 #[test]
+fn test_decode_all_reads_the_end_of_its_source_once() {
+    use super::copy_decode;
+
+    // A source that goes on after it reported its end, the way a terminal
+    // or a message-oriented socket does.
+    struct Resuming<'a> {
+        ended: bool,
+        next: &'a [u8],
+    }
+
+    impl io::Read for Resuming<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.ended {
+                self.ended = true;
+                return Ok(0);
+            }
+            self.next.read(buf)
+        }
+    }
+
+    let frame = encode_all(&b"next"[..], 1).unwrap();
+
+    // An empty source is an error, the same one from both functions, and
+    // what follows its end is left for the next call.
+    let mut source = Resuming {
+        ended: false,
+        next: &frame,
+    };
+    let expected = copy_decode(&mut source, io::sink()).unwrap_err();
+    assert_eq!(decode_all(&mut source).unwrap(), b"next");
+
+    let mut source = Resuming {
+        ended: false,
+        next: &frame,
+    };
+    let error = decode_all(&mut source).unwrap_err();
+    assert_eq!(error.kind(), expected.kind());
+    assert_eq!(error.to_string(), expected.to_string());
+    assert_eq!(decode_all(&mut source).unwrap(), b"next");
+}
+
+#[test]
 fn test_cli_compatibility() {
     let input = include_bytes!("../../assets/example.txt.zst");
 

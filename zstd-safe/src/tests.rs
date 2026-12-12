@@ -6,6 +6,52 @@ use self::std::vec::Vec;
 const INPUT: &[u8] = b"Rust is a multi-paradigm system programming language focused on safety, especially safe concurrency. Rust is syntactically similar to C++, but is designed to provide better memory safety while maintaining high performance.";
 const LONG_CONTENT: &str = include_str!("lib.rs");
 
+#[test]
+fn write_from_slice_stops_at_capacity() {
+    let mut dst = *b"abcde";
+    let mut out = zstd_safe::OutBuffer::around_pos(&mut dst[..], 1);
+    assert_eq!(out.write_from_slice(b"12"), 2);
+    assert_eq!(out.write_from_slice(b""), 0);
+    assert_eq!(out.pos(), 3);
+    assert_eq!(out.write_from_slice(b"345"), 2);
+    assert_eq!(out.write_from_slice(b"6"), 0);
+    assert_eq!(out.pos(), 5);
+    assert_eq!(&dst, b"a1234");
+}
+
+#[test]
+fn write_from_slice_accepts_an_empty_destination() {
+    let mut dst = [];
+    let mut out = zstd_safe::OutBuffer::around(&mut dst[..]);
+    assert_eq!(out.write_from_slice(b"abc"), 0);
+    assert_eq!(out.pos(), 0);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn write_from_slice_uses_spare_capacity() {
+    let mut dst = Vec::with_capacity(8);
+    dst.push(1);
+    let mut out = zstd_safe::OutBuffer::around_pos(&mut dst, 3);
+    assert_eq!(out.write_from_slice(&[2, 3]), 2);
+    assert_eq!(out.pos(), 5);
+    assert_eq!(dst, [1, 0, 0, 2, 3]);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn write_from_slice_respects_cursor_offset() {
+    let mut cursor = std::io::Cursor::new(b"abcdef".to_vec());
+    cursor.set_position(2);
+    let mut out = zstd_safe::OutBuffer::around(&mut cursor);
+    assert_eq!(out.write_from_slice(b"xy"), 2);
+    assert_eq!(cursor.get_ref(), b"abxy");
+
+    let mut out = zstd_safe::OutBuffer::around(&mut cursor);
+    assert_eq!(out.write_from_slice(b""), 0);
+    assert_eq!(cursor.into_inner(), b"ab");
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn test_writebuf() {

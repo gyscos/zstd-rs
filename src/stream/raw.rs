@@ -87,39 +87,15 @@ pub trait Operation {
 /// Dummy operation that just copies its input to the output.
 pub struct NoOp;
 
+#[forbid(unsafe_code)]
 impl Operation for NoOp {
     fn run<C: WriteBuf + ?Sized>(
         &mut self,
         input: &mut InBuffer<'_>,
         output: &mut OutBuffer<'_, C>,
     ) -> io::Result<usize> {
-        // Skip the prelude
-        let src = &input.src[input.pos..];
-        let output_pos = output.pos();
-        // Read the capacity once, and take the pointer after it, as
-        // zstd-safe does before calling zstd: `WriteBuf` promises the two
-        // agree, and checking one reading of the capacity against the
-        // position does not vouch for another.
-        let capacity = output.capacity();
-        if output_pos > capacity {
-            panic!("Given position outside of the buffer bounds.");
-        }
-
-        // Ignore anything past the end
-        let len = usize::min(src.len(), capacity - output_pos);
-        let src = &src[..len];
-
-        // Safe because:
-        // * `as_mut_ptr()` is valid for `capacity` bytes (`WriteBuf`), and
-        //   `output_pos + len <= capacity`.
-        // * `src` and `dst` do not overlap because we have `&mut` to each.
-        unsafe {
-            let dst = output.as_mut_ptr().add(output_pos);
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len)
-        };
+        let len = output.write_from_slice(&input.src[input.pos..]);
         input.set_pos(input.pos() + len);
-        unsafe { output.set_pos(output_pos + len) };
-
         Ok(0)
     }
 }
@@ -527,13 +503,36 @@ mod tests {
     }
 
     #[test]
+    fn test_noop_resumes_after_a_short_write() {
+        use super::{InBuffer, NoOp, Operation, OutBuffer};
+
+        let mut input = InBuffer::around(b"abcdef");
+        input.set_pos(2);
+        let mut dst = [0; 3];
+        let mut out = OutBuffer::around_pos(&mut dst[..], 1);
+        NoOp.run(&mut input, &mut out).unwrap();
+        assert_eq!(input.pos(), 4);
+        assert_eq!(out.pos(), 3);
+        NoOp.run(&mut input, &mut out).unwrap();
+        assert_eq!(input.pos(), 4);
+        assert_eq!(dst, [0, b'c', b'd']);
+
+        let mut rest = [0; 3];
+        let mut out = OutBuffer::around(&mut rest[..]);
+        NoOp.run(&mut input, &mut out).unwrap();
+        assert_eq!(input.pos(), 6);
+        assert_eq!(out.pos(), 2);
+        assert_eq!(rest, [b'e', b'f', 0]);
+    }
+
+    #[test]
     fn test_noop_reads_the_capacity_once() {
         use super::{InBuffer, NoOp, Operation, OutBuffer};
 
-        // The capacity shrinks at any of its readings (`around_pos`, `pos`,
-        // `run`, `set_pos`), to above or below the position. The copy must
-        // stay within the buffer either way: `set_pos` panics when the
-        // position no longer fits.
+        // The capacity shrinks at any of its readings (`around_pos`,
+        // `write_from_slice`, `set_pos`, `pos`), to above or below the
+        // position. The copy must stay within the buffer either way:
+        // `set_pos` panics when the position no longer fits.
         for keep in [40, 16] {
             for shrink_at in 1..6 {
                 let res = std::panic::catch_unwind(|| {

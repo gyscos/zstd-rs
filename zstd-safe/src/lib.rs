@@ -4073,6 +4073,10 @@ impl<'a, C: WriteBuf + ?Sized> OutBuffer<'a, C> {
     /// number. Like `set_pos`, this sets the length of a `Vec` to the new
     /// position, even when the input is empty.
     ///
+    /// # Panics
+    ///
+    /// If the position is past the capacity of the buffer.
+    ///
     /// ```
     /// use zstd_safe::OutBuffer;
     ///
@@ -4086,11 +4090,14 @@ impl<'a, C: WriteBuf + ?Sized> OutBuffer<'a, C> {
     pub fn write_from_slice(&mut self, src: &[u8]) -> usize {
         let len = src.len().min(self.checked_capacity() - self.pos);
         if len != 0 {
-            // Safety: WriteBuf guarantees a writable buffer of the checked
-            // capacity, and pos + len fits within it.
+            // Safety:
+            // * `as_mut_ptr()`, taken after the capacity was read, is valid
+            //   for that capacity (`WriteBuf`), and `pos + len` fits in it.
+            // * `src` and the buffer do not overlap: `self` holds the only
+            //   reference to the buffer.
             unsafe {
                 let dst = self.dst.as_mut_ptr().add(self.pos);
-                core::ptr::copy(src.as_ptr(), dst, len);
+                core::ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
             }
         }
         // Safety: the prefix was initialized and we just wrote len bytes.
@@ -4098,10 +4105,13 @@ impl<'a, C: WriteBuf + ?Sized> OutBuffer<'a, C> {
         len
     }
 
+    /// The capacity of the buffer, after checking that the position fits in it.
+    ///
+    /// The caller writes within that capacity, not within a second reading of
+    /// it.
     fn checked_capacity(&self) -> usize {
         // `WriteBuf` promises the capacity does not shrink under us, but
-        // check before copying or handing the buffer to zstd. Both paths
-        // must use the same capacity that was checked here.
+        // checking costs nothing.
         let capacity = self.dst.capacity();
         if self.pos > capacity {
             panic!("Given position outside of the buffer bounds.");
@@ -4110,6 +4120,10 @@ impl<'a, C: WriteBuf + ?Sized> OutBuffer<'a, C> {
     }
 
     fn wrap<'b>(&'b mut self) -> OutBufferWrapper<'b, 'a, C> {
+        // zstd refuses a position past the end before doing anything, and
+        // `set_pos()` would panic on it once the call returned: check it
+        // first, while a compression context still knows about the frame it
+        // has in progress.
         let capacity = self.checked_capacity();
         OutBufferWrapper {
             buf: zstd_sys::ZSTD_outBuffer {

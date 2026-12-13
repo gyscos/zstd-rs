@@ -50,6 +50,16 @@ fn compile_zstd_cmake() {
         config.define("CMAKE_VISIBILITY_INLINES_HIDDEN", "ON");
     }
 
+    // CMake gets the compiler that the cc crate finds, unless a toolchain
+    // file chooses one: the flags are only checked against the former.
+    if !has_cmake_toolchain_file() {
+        let mut probe = cc::Build::new();
+        probe.cargo_metadata(!cfg!(feature = "non-cargo"));
+        for flag in accepted_stack_probe_flags(&probe) {
+            config.cflag(flag);
+        }
+    }
+
     // Feature flags the cc backend applies as plain preprocessor defines.
     if cfg!(feature = "debug") {
         config.cflag("-DDEBUGLEVEL=5");
@@ -93,6 +103,9 @@ fn compile_zstd_cmake() {
 
         if hide_symbols() && !target_is_msvc() {
             seekable.flag("-fvisibility=hidden");
+        }
+        for flag in accepted_stack_probe_flags(&seekable) {
+            seekable.flag(flag);
         }
 
         let mut entries: Vec<_> = fs::read_dir("zstd/contrib/seekable_format")
@@ -360,6 +373,9 @@ fn compile_zstd() {
     config
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections");
+    for flag in accepted_stack_probe_flags(&config) {
+        config.flag(flag);
+    }
     // The default RISC-V targets (riscv64gc) do not assume the vector
     // extension, and code using it would not run on CPUs without it: only use
     // it when the Rust code is built for it too.
@@ -461,6 +477,84 @@ fn compile_zstd() {
 /// up handing gcc-style flags to `cl.exe`, which warns on every file.
 fn target_is_msvc() -> bool {
     env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() == "msvc"
+}
+
+/// Flags that make the C compiler probe the stack in large frames, in order:
+/// each one only means something with the ones before it.
+///
+/// A function with more than a page of locals can move the stack pointer past
+/// the guard page at the end of a thread's stack, and then write to whatever is
+/// mapped below it (often another thread's stack) instead of faulting. rustc
+/// probes the stack in Rust code for this reason; C compilers only do it when
+/// asked, and zstd's legacy decoders keep tables and contexts of 16 KB to
+/// 141 KB on the stack.
+///
+/// Windows toolchains always probe large frames, and wasm has no guard page.
+/// Clang only implements the flag for Linux and FreeBSD targets on some
+/// architectures (not 32-bit ARM, for one), and ignores it elsewhere, Apple
+/// targets included. GCC on aarch64 assumes a 64 KiB guard unless told
+/// otherwise, while a thread's guard is often a single 4 KiB page.
+fn stack_probe_flags() -> &'static [&'static str] {
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_vendor =
+        env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
+    if env::var_os("CARGO_CFG_WINDOWS").is_some()
+        || target_vendor == "apple"
+        || target_arch.starts_with("wasm")
+    {
+        &[]
+    } else if target_arch == "aarch64" {
+        &[
+            "-fstack-clash-protection",
+            "--param=stack-clash-protection-guard-size=12",
+        ]
+    } else {
+        &["-fstack-clash-protection"]
+    }
+}
+
+/// The `stack_probe_flags()` that the compiler of `build` accepts.
+fn accepted_stack_probe_flags(build: &cc::Build) -> Vec<&'static str> {
+    let flags = stack_probe_flags();
+    if flags.is_empty() {
+        return Vec::new();
+    }
+    // Clang only warns that it does not use `--param`, which the check of the
+    // cc crate does not catch: that one is for GCC only.
+    let is_gnu = build
+        .try_get_compiler()
+        .map_or(false, |tool| tool.is_like_gnu());
+    flags
+        .iter()
+        .copied()
+        .take_while(|flag| {
+            (is_gnu || !flag.starts_with("--param"))
+                && build.is_flag_supported(flag).unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Whether a CMake toolchain file is set for the target, in one of the
+/// environment variables that the cmake crate reads.
+#[cfg(feature = "cmake")]
+fn has_cmake_toolchain_file() -> bool {
+    const VAR: &str = "CMAKE_TOOLCHAIN_FILE";
+    let target = env::var("TARGET").unwrap_or_default();
+    let kind = if env::var("HOST").ok().as_ref() == Some(&target) {
+        "HOST"
+    } else {
+        "TARGET"
+    };
+    let vars = [
+        format!("{}_{}", VAR, target),
+        format!("{}_{}", VAR, target.replace('-', "_")),
+        format!("{}_{}", kind, VAR),
+        VAR.to_owned(),
+    ];
+    for var in &vars {
+        cargo_print(&format_args!("rerun-if-env-changed={}", var));
+    }
+    vars.iter().any(|var| env::var_os(var).is_some())
 }
 
 /// Should the C library's symbols be hidden?

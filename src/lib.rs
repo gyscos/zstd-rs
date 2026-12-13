@@ -24,7 +24,7 @@
 //! | Feature | Default | Description |
 //! | --- | --- | --- |
 //! | `arrays` | yes | Use fixed-size arrays (`[u8; N]`) as output buffers. |
-//! | `legacy` | yes | Decode frames written by zstd versions older than 0.8. |
+//! | `legacy` | yes | Decode frames written by zstd versions older than 0.8. A system library (`pkg-config`) decodes them only if it was built with legacy support, which zstd 1.6.0 leaves out by default. |
 //! | `zdict_builder` | yes | Train new dictionaries. *Using* a dictionary always works. |
 //! | `experimental` | | Expose zstd's experimental API, which has no stability guarantees. |
 //! | `zstdmt` | | Multi-threaded compression inside the C library. |

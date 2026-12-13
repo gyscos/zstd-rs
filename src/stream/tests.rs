@@ -198,13 +198,27 @@ fn test_legacy() {
     // Read the content from that file
     let expected = include_bytes!("../../assets/example.txt");
 
-    for version in &[5, 6, 7, 8] {
+    for version in 5..=8 {
         let filename = format!("assets/example.txt.v{}.zst", version);
         let file = fs::File::open(filename).unwrap();
         let mut decoder = Decoder::new(file).unwrap();
 
         let mut buffer = Vec::new();
-        decoder.read_to_end(&mut buffer).unwrap();
+        if let Err(error) = decoder.read_to_end(&mut buffer) {
+            let is_legacy = version < 8;
+            assert!(
+                is_legacy && is_unsupported_by_system(&error),
+                "error decompressing legacy version {}: {}",
+                version,
+                error
+            );
+            eprintln!(
+                "skipping legacy version {}: the system library was built \
+                 without legacy support",
+                version
+            );
+            continue;
+        }
 
         assert_eq!(
             &expected[..],
@@ -213,6 +227,22 @@ fn test_legacy() {
             version
         );
     }
+}
+
+/// Whether a system library reported a frame format that it was built
+/// without: the `legacy` feature only applies to the bundled source.
+#[cfg(feature = "legacy")]
+fn is_unsupported_by_system(error: &io::Error) -> bool {
+    use zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_prefix_unknown;
+
+    cfg!(all(
+        feature = "pkg-config",
+        not(feature = "vendored"),
+        not(feature = "rust-backend")
+    )) && error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<crate::Error>())
+        .map_or(false, |error| error.is(ZSTD_error_prefix_unknown))
 }
 
 // Check that compressing+decompressing some data gives back the original

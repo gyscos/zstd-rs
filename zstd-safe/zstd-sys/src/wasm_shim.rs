@@ -1,8 +1,15 @@
 use alloc::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use core::ffi::{c_int, c_void};
 
-const USIZE_ALIGN: usize = core::mem::align_of::<usize>();
-const USIZE_SIZE: usize = core::mem::size_of::<usize>();
+/// Size (and alignment) of the header stored below each allocation, holding
+/// the full allocation size so the `Layout` can be rebuilt on free.
+///
+/// `malloc` returns memory aligned for every type with fundamental alignment,
+/// and zstd stores 64-bit fields in what it allocates, so the header is as
+/// wide as the alignment it has to preserve, rather than only wide enough for
+/// a `usize`: on `wasm32` that alignment is 8, while `usize` is 4. Same header
+/// as the `ZSTD_customMem` allocator in `zstd-safe`.
+const HEADER: usize = 16;
 
 #[no_mangle]
 pub unsafe extern "C" fn rust_zstd_wasm_shim_qsort(
@@ -78,16 +85,16 @@ pub extern "C" fn rust_zstd_wasm_shim_calloc(
 #[inline]
 fn wasm_shim_alloc<const ZEROED: bool>(size: usize) -> *mut c_void {
     // in order to recover the size upon free, we store the size below the allocation
-    // special alignment is never requested via the malloc API,
-    // so it's not stored, and usize-alignment is used
-    // memory layout: [size] [allocation]
+    // special alignment is never requested via the malloc API, so it's not
+    // stored, and the header carries the alignment malloc always provides
+    // memory layout: [size] [padding] [allocation]
 
-    let full_alloc_size = match size.checked_add(USIZE_SIZE) {
+    let full_alloc_size = match size.checked_add(HEADER) {
         Some(full_alloc_size) => full_alloc_size,
         None => return core::ptr::null_mut(),
     };
     // Layout also checks that the aligned size fits in isize::MAX.
-    let layout = match Layout::from_size_align(full_alloc_size, USIZE_ALIGN) {
+    let layout = match Layout::from_size_align(full_alloc_size, HEADER) {
         Ok(layout) => layout,
         Err(_) => return core::ptr::null_mut(),
     };
@@ -107,7 +114,7 @@ fn wasm_shim_alloc<const ZEROED: bool>(size: usize) -> *mut c_void {
         // SAFETY: ptr is usize-aligned and we've allocated sufficient memory
         ptr.cast::<usize>().write(full_alloc_size);
 
-        ptr.add(USIZE_SIZE).cast()
+        ptr.add(HEADER).cast()
     }
 }
 
@@ -115,19 +122,18 @@ fn wasm_shim_alloc<const ZEROED: bool>(size: usize) -> *mut c_void {
 pub unsafe extern "C" fn rust_zstd_wasm_shim_free(ptr: *mut c_void) {
     // the layout for the allocation needs to be recovered for dealloc
     // - the size must be recovered from directly below the allocation
-    // - the alignment will always by USIZE_ALIGN
+    // - the alignment will always be HEADER
 
     // free(NULL) is a no-op, and zstd relies on it
     if ptr.is_null() {
         return;
     }
 
-    let alloc_ptr = ptr.sub(USIZE_SIZE);
+    let alloc_ptr = ptr.sub(HEADER);
     // SAFETY: the allocation routines must uphold having a valid usize below the provided pointer
     let full_alloc_size = alloc_ptr.cast::<usize>().read();
 
-    let layout =
-        Layout::from_size_align_unchecked(full_alloc_size, USIZE_ALIGN);
+    let layout = Layout::from_size_align_unchecked(full_alloc_size, HEADER);
     dealloc(alloc_ptr.cast(), layout);
 }
 

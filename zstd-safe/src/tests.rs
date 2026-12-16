@@ -750,6 +750,63 @@ fn test_seekable_cstream_error_is_sticky() {
     assert_eq!(&decoded[..written], INPUT);
 }
 
+/// With no operation in progress zstd answers a `SeekableCStream` instead of
+/// refusing it: before the first `init()` it has no frame size to fill, so it
+/// writes an empty frame per call and reads no input, and once the seek table
+/// is out it appends to the archive it just closed. Both report success.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_needs_init() {
+    use crate::seekable::{Seekable, SeekableCStream};
+    use crate::{InBuffer, OutBuffer};
+
+    const INIT_MISSING: &str = "Context should be init first";
+
+    let mut buffer = std::vec![0u8; 512];
+    let mut cstream = SeekableCStream::create();
+    let archive = {
+        let mut output = OutBuffer::around(&mut buffer[..]);
+        let mut input = InBuffer::around(INPUT);
+
+        // A stream that was never initialized has no archive to write to.
+        let res = cstream.compress_stream(&mut output, &mut input);
+        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        let res = cstream.end_frame(&mut output);
+        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        let res = cstream.end_stream(&mut output);
+        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        assert_eq!((input.pos(), output.pos()), (0, 0));
+
+        // Write a whole archive, the way the methods document.
+        cstream.init(3, true, 64).unwrap();
+        while input.pos() < input.src.len() {
+            cstream.compress_stream(&mut output, &mut input).unwrap();
+        }
+        while cstream.end_stream(&mut output).unwrap() != 0 {}
+        let archive = output.pos();
+
+        // Reusing the stream from there needs another `init()`: these bytes
+        // would land past the seek table, where no reader of it looks.
+        let mut input = InBuffer::around(INPUT);
+        let res = cstream.compress_stream(&mut output, &mut input);
+        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        let res = cstream.end_frame(&mut output);
+        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        let res = cstream.end_stream(&mut output);
+        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        assert_eq!((input.pos(), output.pos()), (0, archive));
+
+        archive
+    };
+
+    // So the archive still reads back as what was written to it.
+    let mut seekable = Seekable::create();
+    seekable.init_buff(&buffer[..archive]).unwrap();
+    let mut decoded = std::vec![0u8; INPUT.len()];
+    let written = seekable.decompress(&mut decoded[..], 0).unwrap();
+    assert_eq!(&decoded[..written], INPUT);
+}
+
 #[cfg(feature = "seekable")]
 fn check_seekable_decompression<F>(mut decompress: F)
 where

@@ -40,12 +40,20 @@ impl core::fmt::Display for FrameIndexTooLargeError {
 /// to start a new compression operation call `init()`.
 ///
 /// Once an operation fails, the stream refuses to carry on, and hands the same
-/// error back until `init()` starts a new one.
+/// error back until `init()` starts a new one. So does a stream with no
+/// operation in progress: one that was never initialized, and one whose
+/// archive `end_stream()` already finished.
 // A call that fails may have written to the output first, and counted these
 // bytes as part of the frame: `ZSTD_seekable_endFrame()` ends the frame, and
 // only then fails to log it. The position of the output is put back for a
 // failed call, so the bytes are lost, and the frames that follow would not be
 // where the seek table says. Hence the `Poison`.
+//
+// It also holds `INIT_MISSING_ERROR` while there is no operation to serve,
+// because zstd answers those calls instead of refusing them: with no frame
+// size to fill it writes an empty frame per call and reads no input, and once
+// the seek table is out it appends to the archive it just closed. Both report
+// success, and both leave an archive that does not hold what the caller wrote.
 pub struct SeekableCStream(NonNull<zstd_sys::ZSTD_seekable_CStream>, Poison);
 
 // Safety: the stream is an owned heap allocation with no thread-local state,
@@ -67,7 +75,7 @@ impl SeekableCStream {
         // Safety: Just FFI
         Some(SeekableCStream(
             NonNull::new(unsafe { zstd_sys::ZSTD_seekable_createCStream() })?,
-            Poison::default(),
+            Poison(Some(INIT_MISSING_ERROR)),
         ))
     }
 
@@ -185,7 +193,13 @@ impl SeekableCStream {
                 ptr_mut(&mut output),
             )
         };
-        self.1.record(output.check(parse_code(code)))
+        let res = self.1.record(output.check(parse_code(code)));
+        if res == Ok(0) {
+            // The seek table is out, and the archive with it: the next one
+            // starts with its own `init()`.
+            self.1 = Poison(Some(INIT_MISSING_ERROR));
+        }
+        res
     }
 }
 

@@ -1,4 +1,4 @@
-use alloc::alloc::{alloc, alloc_zeroed, dealloc, Layout};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 use core::ffi::{c_int, c_void};
 
 /// Size (and alignment) of the header stored below each allocation, holding
@@ -116,6 +116,40 @@ fn wasm_shim_alloc<const ZEROED: bool>(size: usize) -> *mut c_void {
 
         ptr.add(HEADER).cast()
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_zstd_wasm_shim_realloc(
+    old_ptr: *mut c_void,
+    new_size: usize,
+) -> *const c_void {
+    if old_ptr.is_null() {
+        return wasm_shim_alloc::<false>(new_size);
+    }
+
+    let old_alloc_ptr = old_ptr.sub(HEADER);
+    // SAFETY: the allocation routines must uphold having a valid usize below the provided pointer
+    let full_old_alloc_size = old_alloc_ptr.cast::<usize>().read();
+
+    let full_new_alloc_size = match new_size.checked_add(HEADER) {
+        Some(full_new_alloc_size) => full_new_alloc_size,
+        None => return core::ptr::null_mut(),
+    };
+
+    let old_layout =
+        Layout::from_size_align_unchecked(full_old_alloc_size, HEADER);
+
+    let new_alloc_ptr = realloc(old_alloc_ptr.cast(), old_layout, new_size);
+
+    if new_alloc_ptr.is_null() {
+        // zstd surfaces NULL as a memory_allocation error
+        return core::ptr::null_mut();
+    }
+
+    // SAFETY: new_alloc_ptr is usize-aligned and we've allocated sufficient memory
+    new_alloc_ptr.cast::<usize>().write(full_new_alloc_size);
+
+    new_alloc_ptr.add(HEADER).cast()
 }
 
 #[no_mangle]

@@ -600,7 +600,7 @@ fn main() {
                 .expect("Manifest dir is always set by cargo"),
         );
         (vec![], vec![manifest_dir.join("zstd/lib")])
-    } else if (cfg!(feature = "pkg-config") 
+    } else if (cfg!(feature = "pkg-config")
         && !cfg!(feature = "vendored"))
         || env::var_os("ZSTD_SYS_USE_PKG_CONFIG").is_some()
     {

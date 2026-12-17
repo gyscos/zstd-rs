@@ -1,4 +1,4 @@
-use alloc::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use core::ffi::{c_int, c_void};
 
 /// Size (and alignment) of the header stored below each allocation, holding
@@ -130,26 +130,16 @@ pub unsafe extern "C" fn rust_zstd_wasm_shim_realloc(
     let old_alloc_ptr = old_ptr.sub(HEADER);
     // SAFETY: the allocation routines must uphold having a valid usize below the provided pointer
     let full_old_alloc_size = old_alloc_ptr.cast::<usize>().read();
+    let old_size = full_old_alloc_size - HEADER;
 
-    let full_new_alloc_size = match new_size.checked_add(HEADER) {
-        Some(full_new_alloc_size) => full_new_alloc_size,
-        None => return core::ptr::null_mut(),
-    };
-
-    let old_layout =
-        Layout::from_size_align_unchecked(full_old_alloc_size, HEADER);
-
-    let new_alloc_ptr = realloc(old_alloc_ptr.cast(), old_layout, new_size);
-
-    if new_alloc_ptr.is_null() {
-        // zstd surfaces NULL as a memory_allocation error
-        return core::ptr::null_mut();
-    }
-
-    // SAFETY: new_alloc_ptr is usize-aligned and we've allocated sufficient memory
-    new_alloc_ptr.cast::<usize>().write(full_new_alloc_size);
-
-    new_alloc_ptr.add(HEADER).cast()
+    let new_ptr = wasm_shim_alloc::<false>(new_size);
+    core::ptr::copy_nonoverlapping(
+        old_ptr as *const u8,
+        new_ptr as *mut u8,
+        core::cmp::min(old_size, new_size),
+    );
+    rust_zstd_wasm_shim_free(old_ptr);
+    new_ptr
 }
 
 #[no_mangle]

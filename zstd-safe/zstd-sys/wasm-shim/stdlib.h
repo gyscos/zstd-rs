@@ -12,7 +12,7 @@ void rust_zstd_wasm_shim_qsort(void* base, size_t nitems, size_t size,
 
 #define malloc(size) rust_zstd_wasm_shim_malloc(size)
 #define calloc(nmemb, size) rust_zstd_wasm_shim_calloc(nmemb, size)
-#define	realloc(ptr, size) rust_zstd_wasm_shim_realloc(ptr, size)
+#define realloc(ptr, size) rust_zstd_wasm_shim_realloc(ptr, size)
 #define free(ptr) rust_zstd_wasm_shim_free(ptr)
 #define qsort(base, nitems, size, compar) \
   rust_zstd_wasm_shim_qsort(base, nitems, size, compar)

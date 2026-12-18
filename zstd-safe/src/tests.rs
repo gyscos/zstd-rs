@@ -2,6 +2,8 @@ extern crate std;
 use crate as zstd_safe;
 
 use self::std::vec::Vec;
+#[cfg(feature = "seekable")]
+use zstd_safe::zstd_sys::ZSTD_ErrorCode;
 
 const INPUT: &[u8] = b"Rust is a multi-paradigm system programming language focused on safety, especially safe concurrency. Rust is syntactically similar to C++, but is designed to provide better memory safety while maintaining high performance.";
 const LONG_CONTENT: &str = include_str!("lib.rs");
@@ -638,42 +640,10 @@ fn test_init_using_dictionaries_clears_the_poison() {
 
 #[cfg(feature = "seekable")]
 fn new_seekable_archive(input: &[u8]) -> Vec<u8> {
-    use crate::{seekable::SeekableCStream, InBuffer, OutBuffer};
-
-    // Make sure the buffer is big enough
-    // The buffer needs to be bigger as the uncompressed data here as the seekable archive has
-    // more meta data than actual compressed data because the input is really small and we use
-    // a max_frame_size of 64, which is way to small for real-world usages.
-    let mut buffer = std::vec![0u8; 512];
-    let mut cstream = SeekableCStream::create();
-    cstream
-        .init(3, true, 64)
-        .map_err(zstd_safe::get_error_name)
-        .unwrap();
-    let mut in_buffer = InBuffer::around(input);
-    let mut out_buffer = OutBuffer::around(&mut buffer[..]);
-
-    // This could get stuck if the buffer is too small
-    while in_buffer.pos() < in_buffer.src.len() {
-        cstream
-            .compress_stream(&mut out_buffer, &mut in_buffer)
-            .map_err(zstd_safe::get_error_name)
-            .unwrap();
-    }
-
-    // Make sure everything is flushed to out_buffer
-    loop {
-        if cstream
-            .end_stream(&mut out_buffer)
-            .map_err(zstd_safe::get_error_name)
-            .unwrap()
-            == 0
-        {
-            break;
-        }
-    }
-
-    Vec::from(out_buffer.as_slice())
+    // A max_frame_size of 64 is way too small for real-world usages, but
+    // gives several frames for a small input.
+    let mut cstream = crate::seekable::SeekableCStream::create();
+    seekable_archive(&mut cstream, input, 64)
 }
 
 /// Nothing keeps the public `InBuffer::pos` within `src`, and
@@ -750,6 +720,68 @@ fn test_seekable_cstream_error_is_sticky() {
     assert_eq!(&decoded[..written], INPUT);
 }
 
+/// Asserts that `res` failed with an error of this kind.
+#[cfg(feature = "seekable")]
+#[track_caller]
+fn assert_error_kind(res: crate::SafeResult, kind: ZSTD_ErrorCode) {
+    match res {
+        Err(code) if zstd_safe::is_error_kind(code, kind) => {}
+        _ => panic!("expected {:?}, got {:?}", kind, res),
+    }
+}
+
+/// Runs `step` with room for 3 more bytes of `buffer` after `*pos`, so that
+/// each end has data left to flush, and moves `*pos` past them.
+#[cfg(feature = "seekable")]
+fn small_step(
+    buffer: &mut [u8],
+    pos: &mut usize,
+    step: impl FnOnce(&mut crate::OutBuffer<'_, [u8]>) -> crate::SafeResult,
+) -> crate::SafeResult {
+    let mut output =
+        crate::OutBuffer::around_pos(&mut buffer[..*pos + 3], *pos);
+    let res = step(&mut output);
+    *pos = output.pos();
+    res
+}
+
+/// Compresses `input` into a seekable archive, with frames of at most
+/// `max_frame_size` bytes (0: the default size).
+#[cfg(feature = "seekable")]
+fn seekable_archive(
+    cstream: &mut crate::seekable::SeekableCStream,
+    input: &[u8],
+    max_frame_size: u32,
+) -> Vec<u8> {
+    let mut buffer = std::vec![0u8; 2 * input.len() + 1024];
+    let mut output = crate::OutBuffer::around(&mut buffer[..]);
+    let mut input = crate::InBuffer::around(input);
+    cstream.init(3, true, max_frame_size).unwrap();
+    while input.pos() < input.src.len() {
+        cstream.compress_stream(&mut output, &mut input).unwrap();
+    }
+    while cstream.end_stream(&mut output).unwrap() != 0 {}
+    let written = output.pos();
+    buffer.truncate(written);
+    buffer
+}
+
+/// Decompresses a whole seekable archive, and checks its frame count.
+#[cfg(feature = "seekable")]
+fn seekable_contents(archive: &[u8], num_frames: u32) -> Vec<u8> {
+    let mut seekable = crate::seekable::Seekable::create();
+    seekable.init_buff(archive).unwrap();
+    assert_eq!(seekable.num_frames(), num_frames);
+    let last = num_frames - 1;
+    let offset = seekable.frame_decompressed_offset(last).unwrap();
+    let size =
+        offset as usize + seekable.frame_decompressed_size(last).unwrap();
+    let mut decoded = std::vec![0u8; size];
+    let written = seekable.decompress(&mut decoded[..], 0).unwrap();
+    decoded.truncate(written);
+    decoded
+}
+
 /// zstd itself would write an empty frame per call before the first `init()`,
 /// and append to the archive once its seek table is out.
 #[cfg(feature = "seekable")]
@@ -758,7 +790,8 @@ fn test_seekable_cstream_needs_init() {
     use crate::seekable::{Seekable, SeekableCStream};
     use crate::{InBuffer, OutBuffer};
 
-    const INIT_MISSING: &str = "Context should be init first";
+    const INIT_MISSING: ZSTD_ErrorCode =
+        ZSTD_ErrorCode::ZSTD_error_init_missing;
 
     let mut buffer = std::vec![0u8; 512];
     let mut cstream = SeekableCStream::create();
@@ -768,11 +801,11 @@ fn test_seekable_cstream_needs_init() {
 
         // A stream that was never initialized has no archive to write to.
         let res = cstream.compress_stream(&mut output, &mut input);
-        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        assert_error_kind(res, INIT_MISSING);
         let res = cstream.end_frame(&mut output);
-        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        assert_error_kind(res, INIT_MISSING);
         let res = cstream.end_stream(&mut output);
-        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        assert_error_kind(res, INIT_MISSING);
         assert_eq!((input.pos(), output.pos()), (0, 0));
 
         // Write a whole archive, the way the methods document.
@@ -787,9 +820,9 @@ fn test_seekable_cstream_needs_init() {
         // would land past the seek table, where no reader of it looks.
         let mut input = InBuffer::around(INPUT);
         let res = cstream.compress_stream(&mut output, &mut input);
-        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        assert_error_kind(res, INIT_MISSING);
         let res = cstream.end_frame(&mut output);
-        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        assert_error_kind(res, INIT_MISSING);
         // Ending the archive again has nothing left to do.
         assert_eq!(cstream.end_stream(&mut output), Ok(0));
         assert_eq!((input.pos(), output.pos()), (0, archive));
@@ -811,23 +844,9 @@ fn test_seekable_cstream_needs_init() {
 #[test]
 fn test_seekable_cstream_refuses_input_while_ending() {
     use crate::seekable::{Seekable, SeekableCStream};
-    use crate::{InBuffer, OutBuffer, SafeResult};
+    use crate::InBuffer;
 
-    const STAGE_WRONG: &str =
-        "Operation not authorized at current processing stage";
-
-    /// Runs `step` with room for 3 more bytes of `buffer` after `*pos`, so
-    /// that each end has data left to flush, and moves `*pos` past them.
-    fn small_step(
-        buffer: &mut [u8],
-        pos: &mut usize,
-        step: impl FnOnce(&mut OutBuffer<'_, [u8]>) -> SafeResult,
-    ) -> SafeResult {
-        let mut output = OutBuffer::around_pos(&mut buffer[..*pos + 3], *pos);
-        let res = step(&mut output);
-        *pos = output.pos();
-        res
-    }
+    const STAGE_WRONG: ZSTD_ErrorCode = ZSTD_ErrorCode::ZSTD_error_stage_wrong;
 
     let mut buffer = std::vec![0u8; 1024];
     let mut pos = 0;
@@ -848,7 +867,7 @@ fn test_seekable_cstream_refuses_input_while_ending() {
     let res = small_step(&mut buffer, &mut pos, |o| {
         cstream.compress_stream(o, &mut more)
     });
-    assert_eq!(res.map_err(zstd_safe::get_error_name), Err(STAGE_WRONG));
+    assert_error_kind(res, STAGE_WRONG);
     assert_eq!(more.pos(), 0);
     while small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o)).unwrap()
         != 0
@@ -868,9 +887,9 @@ fn test_seekable_cstream_refuses_input_while_ending() {
     let res = small_step(&mut buffer, &mut pos, |o| {
         cstream.compress_stream(o, &mut late)
     });
-    assert_eq!(res.map_err(zstd_safe::get_error_name), Err(STAGE_WRONG));
+    assert_error_kind(res, STAGE_WRONG);
     let res = small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o));
-    assert_eq!(res.map_err(zstd_safe::get_error_name), Err(STAGE_WRONG));
+    assert_error_kind(res, STAGE_WRONG);
     assert_eq!(late.pos(), 0);
     while small_step(&mut buffer, &mut pos, |o| cstream.end_stream(o)).unwrap()
         != 0
@@ -882,6 +901,96 @@ fn test_seekable_cstream_refuses_input_while_ending() {
     let mut decoded = std::vec![0u8; 2 * INPUT.len()];
     let written = seekable.decompress(&mut decoded[..], 0).unwrap();
     assert_eq!(&decoded[..written], [INPUT, INPUT].concat());
+}
+
+/// `end_stream()` also completes a frame end that is still flushing.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_end_stream_during_frame_end() {
+    use crate::seekable::SeekableCStream;
+    use crate::InBuffer;
+
+    let mut buffer = std::vec![0u8; 1024];
+    let mut pos = 0;
+    let mut cstream = SeekableCStream::create();
+    cstream.init(3, true, 0).unwrap();
+    let mut input = InBuffer::around(INPUT);
+    while input.pos() < input.src.len() {
+        small_step(&mut buffer, &mut pos, |o| {
+            cstream.compress_stream(o, &mut input)
+        })
+        .unwrap();
+    }
+    let res = small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o));
+    assert_ne!(res, Ok(0));
+    while small_step(&mut buffer, &mut pos, |o| cstream.end_stream(o)).unwrap()
+        != 0
+    {}
+
+    assert_eq!(seekable_contents(&buffer[..pos], 1), INPUT);
+}
+
+/// `init()` starts a new archive from any stage of the last one.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_init_from_any_stage() {
+    use crate::seekable::SeekableCStream;
+    use crate::{InBuffer, OutBuffer, SafeResult};
+
+    type End =
+        fn(&mut SeekableCStream, &mut OutBuffer<'_, [u8]>) -> SafeResult;
+    let ends: [End; 2] =
+        [SeekableCStream::end_frame, SeekableCStream::end_stream];
+    for end in ends {
+        for is_flushed in [false, true] {
+            let mut buffer = std::vec![0u8; 1024];
+            let mut pos = 0;
+            let mut cstream = SeekableCStream::create();
+            cstream.init(3, true, 0).unwrap();
+            let mut input = InBuffer::around(INPUT);
+            while input.pos() < input.src.len() {
+                small_step(&mut buffer, &mut pos, |o| {
+                    cstream.compress_stream(o, &mut input)
+                })
+                .unwrap();
+            }
+            let res =
+                small_step(&mut buffer, &mut pos, |o| end(&mut cstream, o));
+            assert_ne!(res, Ok(0));
+            if is_flushed {
+                while small_step(&mut buffer, &mut pos, |o| {
+                    end(&mut cstream, o)
+                })
+                .unwrap()
+                    != 0
+                {}
+            }
+
+            let archive = seekable_archive(&mut cstream, INPUT, 0);
+            assert_eq!(seekable_contents(&archive, 1), INPUT);
+        }
+    }
+}
+
+/// An archive with more frames than the frame log first has room for, which
+/// zstd grows with `realloc`.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_many_frames() {
+    use crate::seekable::SeekableCStream;
+
+    // Not a divisor of the input size: when the last frame is full, zstd
+    // adds an empty one.
+    const FRAME_SIZE: u32 = 100;
+    let input = INPUT.repeat(32);
+    let frame_size = FRAME_SIZE as usize;
+    assert_ne!(input.len() % frame_size, 0);
+    let num_frames = ((input.len() + frame_size - 1) / frame_size) as u32;
+    assert!(num_frames > 64);
+
+    let mut cstream = SeekableCStream::create();
+    let archive = seekable_archive(&mut cstream, &input, FRAME_SIZE);
+    assert_eq!(seekable_contents(&archive, num_frames), input);
 }
 
 #[cfg(feature = "seekable")]

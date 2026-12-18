@@ -750,10 +750,8 @@ fn test_seekable_cstream_error_is_sticky() {
     assert_eq!(&decoded[..written], INPUT);
 }
 
-/// With no operation in progress zstd answers a `SeekableCStream` instead of
-/// refusing it: before the first `init()` it has no frame size to fill, so it
-/// writes an empty frame per call and reads no input, and once the seek table
-/// is out it appends to the archive it just closed. Both report success.
+/// zstd itself would write an empty frame per call before the first `init()`,
+/// and append to the archive once its seek table is out.
 #[cfg(feature = "seekable")]
 #[test]
 fn test_seekable_cstream_needs_init() {
@@ -792,8 +790,8 @@ fn test_seekable_cstream_needs_init() {
         assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
         let res = cstream.end_frame(&mut output);
         assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
-        let res = cstream.end_stream(&mut output);
-        assert_eq!(res.map_err(zstd_safe::get_error_name), Err(INIT_MISSING));
+        // Ending the archive again has nothing left to do.
+        assert_eq!(cstream.end_stream(&mut output), Ok(0));
         assert_eq!((input.pos(), output.pos()), (0, archive));
 
         archive
@@ -805,6 +803,85 @@ fn test_seekable_cstream_needs_init() {
     let mut decoded = std::vec![0u8; INPUT.len()];
     let written = seekable.decompress(&mut decoded[..], 0).unwrap();
     assert_eq!(&decoded[..written], INPUT);
+}
+
+/// Input given while a frame or the archive is still being flushed would land
+/// after the end of that frame, or inside the seek table.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_refuses_input_while_ending() {
+    use crate::seekable::{Seekable, SeekableCStream};
+    use crate::{InBuffer, OutBuffer, SafeResult};
+
+    const STAGE_WRONG: &str =
+        "Operation not authorized at current processing stage";
+
+    /// Runs `step` with room for 3 more bytes of `buffer` after `*pos`, so
+    /// that each end has data left to flush, and moves `*pos` past them.
+    fn small_step(
+        buffer: &mut [u8],
+        pos: &mut usize,
+        step: impl FnOnce(&mut OutBuffer<'_, [u8]>) -> SafeResult,
+    ) -> SafeResult {
+        let mut output = OutBuffer::around_pos(&mut buffer[..*pos + 3], *pos);
+        let res = step(&mut output);
+        *pos = output.pos();
+        res
+    }
+
+    let mut buffer = std::vec![0u8; 1024];
+    let mut pos = 0;
+    let mut cstream = SeekableCStream::create();
+    cstream.init(3, true, 0).unwrap();
+    let mut input = InBuffer::around(INPUT);
+    while input.pos() < input.src.len() {
+        small_step(&mut buffer, &mut pos, |o| {
+            cstream.compress_stream(o, &mut input)
+        })
+        .unwrap();
+    }
+
+    // The first frame is ending: no input until it is out.
+    let res = small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o));
+    assert_ne!(res, Ok(0));
+    let mut more = InBuffer::around(INPUT);
+    let res = small_step(&mut buffer, &mut pos, |o| {
+        cstream.compress_stream(o, &mut more)
+    });
+    assert_eq!(res.map_err(zstd_safe::get_error_name), Err(STAGE_WRONG));
+    assert_eq!(more.pos(), 0);
+    while small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o)).unwrap()
+        != 0
+    {}
+
+    // A second frame, ended with the archive: no input and no other frame end
+    // until the seek table is out.
+    while more.pos() < more.src.len() {
+        small_step(&mut buffer, &mut pos, |o| {
+            cstream.compress_stream(o, &mut more)
+        })
+        .unwrap();
+    }
+    let res = small_step(&mut buffer, &mut pos, |o| cstream.end_stream(o));
+    assert_ne!(res, Ok(0));
+    let mut late = InBuffer::around(INPUT);
+    let res = small_step(&mut buffer, &mut pos, |o| {
+        cstream.compress_stream(o, &mut late)
+    });
+    assert_eq!(res.map_err(zstd_safe::get_error_name), Err(STAGE_WRONG));
+    let res = small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o));
+    assert_eq!(res.map_err(zstd_safe::get_error_name), Err(STAGE_WRONG));
+    assert_eq!(late.pos(), 0);
+    while small_step(&mut buffer, &mut pos, |o| cstream.end_stream(o)).unwrap()
+        != 0
+    {}
+
+    let mut seekable = Seekable::create();
+    seekable.init_buff(&buffer[..pos]).unwrap();
+    assert_eq!(seekable.num_frames(), 2);
+    let mut decoded = std::vec![0u8; 2 * INPUT.len()];
+    let written = seekable.decompress(&mut decoded[..], 0).unwrap();
+    assert_eq!(&decoded[..written], [INPUT, INPUT].concat());
 }
 
 #[cfg(feature = "seekable")]

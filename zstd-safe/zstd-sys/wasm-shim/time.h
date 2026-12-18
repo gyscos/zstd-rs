@@ -6,7 +6,7 @@
 typedef unsigned long long clock_t;
 
 // Clock is just use for progress reporting, which we disable anyway.
-inline clock_t clock() {
+static inline clock_t clock() {
     return 0;
 }
 

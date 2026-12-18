@@ -1,4 +1,4 @@
-use alloc::alloc::{alloc, alloc_zeroed, dealloc, Layout};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 use core::ffi::{c_int, c_void};
 
 /// Size (and alignment) of the header stored below each allocation, holding
@@ -89,14 +89,9 @@ fn wasm_shim_alloc<const ZEROED: bool>(size: usize) -> *mut c_void {
     // stored, and the header carries the alignment malloc always provides
     // memory layout: [size] [padding] [allocation]
 
-    let full_alloc_size = match size.checked_add(HEADER) {
-        Some(full_alloc_size) => full_alloc_size,
+    let layout = match full_layout(size) {
+        Some(layout) => layout,
         None => return core::ptr::null_mut(),
-    };
-    // Layout also checks that the aligned size fits in isize::MAX.
-    let layout = match Layout::from_size_align(full_alloc_size, HEADER) {
-        Ok(layout) => layout,
-        Err(_) => return core::ptr::null_mut(),
     };
 
     unsafe {
@@ -112,34 +107,72 @@ fn wasm_shim_alloc<const ZEROED: bool>(size: usize) -> *mut c_void {
         }
 
         // SAFETY: ptr is usize-aligned and we've allocated sufficient memory
-        ptr.cast::<usize>().write(full_alloc_size);
+        ptr.cast::<usize>().write(layout.size());
 
         ptr.add(HEADER).cast()
     }
 }
 
+/// The layout of an allocation that holds `size` bytes after the header, or
+/// `None` if it would not fit in `isize::MAX`.
+fn full_layout(size: usize) -> Option<Layout> {
+    let full_alloc_size = size.checked_add(HEADER)?;
+    // Layout also checks that the aligned size fits in isize::MAX.
+    Layout::from_size_align(full_alloc_size, HEADER).ok()
+}
+
+/// The start of the allocation behind `ptr`, a pointer that one of the
+/// allocation shims returned, and its layout.
+///
+/// # Safety
+///
+/// `ptr` must come from `wasm_shim_alloc` or `rust_zstd_wasm_shim_realloc`,
+/// and not be freed yet.
+unsafe fn allocation(ptr: *mut c_void) -> Allocation {
+    let base = ptr.cast::<u8>().sub(HEADER);
+    // SAFETY: the allocation routines must uphold having a valid usize below the provided pointer
+    let full_alloc_size = base.cast::<usize>().read();
+    Allocation {
+        base,
+        layout: Layout::from_size_align_unchecked(full_alloc_size, HEADER),
+    }
+}
+
+/// An allocation of the shims, header included.
+struct Allocation {
+    /// Where the header starts.
+    base: *mut u8,
+    /// The layout it was allocated with.
+    layout: Layout,
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rust_zstd_wasm_shim_realloc(
-    old_ptr: *mut c_void,
-    new_size: usize,
-) -> *const c_void {
-    if old_ptr.is_null() {
-        return wasm_shim_alloc::<false>(new_size);
+    ptr: *mut c_void,
+    size: usize,
+) -> *mut c_void {
+    // realloc(NULL, size) is malloc(size)
+    if ptr.is_null() {
+        return wasm_shim_alloc::<false>(size);
     }
 
-    let old_alloc_ptr = old_ptr.sub(HEADER);
-    // SAFETY: the allocation routines must uphold having a valid usize below the provided pointer
-    let full_old_alloc_size = old_alloc_ptr.cast::<usize>().read();
-    let old_size = full_old_alloc_size - HEADER;
+    // When it fails, realloc returns NULL and leaves the old allocation as it
+    // was: zstd keeps it, and frees it later.
+    let new_layout = match full_layout(size) {
+        Some(layout) => layout,
+        None => return core::ptr::null_mut(),
+    };
+    let old = allocation(ptr);
+    // SAFETY: old.base was allocated with old.layout, and the new size is
+    // non-zero (it includes the header) and fits in isize::MAX once aligned.
+    let base = realloc(old.base, old.layout, new_layout.size());
+    if base.is_null() {
+        return core::ptr::null_mut();
+    }
 
-    let new_ptr = wasm_shim_alloc::<false>(new_size);
-    core::ptr::copy_nonoverlapping(
-        old_ptr as *const u8,
-        new_ptr as *mut u8,
-        core::cmp::min(old_size, new_size),
-    );
-    rust_zstd_wasm_shim_free(old_ptr);
-    new_ptr
+    // SAFETY: base is HEADER-aligned, and the allocation holds the header.
+    base.cast::<usize>().write(new_layout.size());
+    base.add(HEADER).cast()
 }
 
 #[no_mangle]
@@ -153,12 +186,8 @@ pub unsafe extern "C" fn rust_zstd_wasm_shim_free(ptr: *mut c_void) {
         return;
     }
 
-    let alloc_ptr = ptr.sub(HEADER);
-    // SAFETY: the allocation routines must uphold having a valid usize below the provided pointer
-    let full_alloc_size = alloc_ptr.cast::<usize>().read();
-
-    let layout = Layout::from_size_align_unchecked(full_alloc_size, HEADER);
-    dealloc(alloc_ptr.cast(), layout);
+    let allocation = allocation(ptr);
+    dealloc(allocation.base, allocation.layout);
 }
 
 #[no_mangle]

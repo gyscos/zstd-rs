@@ -838,6 +838,70 @@ fn test_seekable_cstream_needs_init() {
     assert_eq!(&decoded[..written], INPUT);
 }
 
+/// zstd itself would write no bytes at all for a table it has already
+/// written, and report the whole table as written, or resume in the middle of
+/// the entries a late frame added.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_frame_log_writes_its_table_once() {
+    use crate::seekable::{FrameLog, Seekable};
+    use crate::OutBuffer;
+
+    const STAGE_WRONG: ZSTD_ErrorCode = ZSTD_ErrorCode::ZSTD_error_stage_wrong;
+
+    // One frame of its own, the way the frames of such an archive are made.
+    let mut buffer = std::vec![0u8; zstd_safe::compress_bound(INPUT.len())];
+    let frame_size = zstd_safe::compress(&mut buffer[..], INPUT, 3).unwrap();
+    let frame = &buffer[..frame_size];
+
+    let mut log = FrameLog::create(false);
+    log.log_frame(frame_size as u32, INPUT.len() as u32, None)
+        .unwrap();
+
+    // Write the table a few bytes at a time, as the method documents. No
+    // frame may be logged from the first call on.
+    let mut table = std::vec![0u8; 512];
+    let mut pos = 0;
+    loop {
+        let left =
+            small_step(&mut table, &mut pos, |o| log.write_seek_table(o))
+                .unwrap();
+        if left == 0 {
+            break;
+        }
+        let res = log.log_frame(frame_size as u32, INPUT.len() as u32, None);
+        assert_error_kind(res, STAGE_WRONG);
+    }
+    let written = pos;
+
+    // The table is out: neither call may touch it again.
+    let res = log.log_frame(frame_size as u32, INPUT.len() as u32, None);
+    assert_error_kind(res, STAGE_WRONG);
+    let res = small_step(&mut table, &mut pos, |o| log.write_seek_table(o));
+    assert_error_kind(res, STAGE_WRONG);
+    assert_eq!(pos, written);
+
+    // So the archive reads back as the one frame that was logged.
+    let mut archive = Vec::from(frame);
+    archive.extend_from_slice(&table[..written]);
+    let mut seekable = Seekable::create();
+    seekable.init_buff(&archive).unwrap();
+    assert_eq!(seekable.num_frames(), 1);
+    let mut decoded = std::vec![0u8; INPUT.len()];
+    let decoded_size = seekable.decompress(&mut decoded[..], 0).unwrap();
+    assert_eq!(&decoded[..decoded_size], INPUT);
+
+    // A second archive needs a log of its own.
+    let mut other = FrameLog::create(false);
+    other
+        .log_frame(frame_size as u32, INPUT.len() as u32, None)
+        .unwrap();
+    let mut second = std::vec![0u8; 512];
+    let mut output = OutBuffer::around(&mut second[..]);
+    assert_eq!(other.write_seek_table(&mut output), Ok(0));
+    assert_eq!(output.as_slice(), &table[..written]);
+}
+
 /// Input given while a frame or the archive is still being flushed would land
 /// after the end of that frame, or inside the seek table.
 #[cfg(feature = "seekable")]

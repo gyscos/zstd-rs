@@ -288,12 +288,37 @@ impl Drop for SeekableCStream {
     }
 }
 
+/// How far a `FrameLog` got in writing its seek table.
+///
+/// zstd keeps how much of the table it has written in the log itself, and only
+/// `ZSTD_seekable_initCStream()` puts that back, which a log of its own never
+/// gets. So zstd finds the table already written and answers the calls that
+/// would need it written again, rather than refusing them:
+/// - Writing the table a second time finds nothing left to write, so it writes
+///   no bytes and reports the whole table as written. The archive built from
+///   it holds frames and no seek table, and no reader finds its frames.
+/// - A frame logged after the table was written grows the table, so writing it
+///   again resumes in the middle of the new entries: those bytes are a
+///   fragment of an entry rather than a table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TableStage {
+    /// Taking frames: the table has not been written yet.
+    Logging,
+    /// `write_seek_table()` has data left to write.
+    Writing,
+    /// `write_seek_table()` returned 0: the table is out.
+    Written,
+}
+
 /// Allows for the seek table to be constructed directly.
 ///
 /// This table can then be appended to a file of concatenated frames. This allows the
 /// frames to be compressed independently, even in parallel, and compiled together
 /// afterward into a seekable archive.
-pub struct FrameLog(NonNull<zstd_sys::ZSTD_frameLog>);
+///
+/// A log writes its table once: it takes frames until `write_seek_table()`
+/// starts, and another archive needs another log.
+pub struct FrameLog(NonNull<zstd_sys::ZSTD_frameLog>, TableStage);
 
 // Safety: as for `SeekableCStream` - owned, not thread-bound, and only mutated
 // through `&mut self`.
@@ -310,6 +335,7 @@ impl FrameLog {
             NonNull::new(unsafe {
                 zstd_sys::ZSTD_seekable_createFrameLog(checksum_flag as i32)
             })?,
+            TableStage::Logging,
         ))
     }
 
@@ -329,12 +355,18 @@ impl FrameLog {
     /// and any value assigned to it will be ignored. If the `FrameLog` was created with
     /// `checksum_flag == true`, it should be the least significant 32 bits of the XXH64
     /// hash of the uncompressed data.
+    ///
+    /// Fails with a `stage_wrong` error once `write_seek_table()` started: the
+    /// table cannot describe a frame logged after it.
     pub fn log_frame(
         &mut self,
         compressed_size: u32,
         decompressed_size: u32,
         checksum: Option<u32>,
     ) -> SafeResult {
+        if self.1 != TableStage::Logging {
+            return Err(STAGE_WRONG_ERROR);
+        }
         // Safety: Just FFI
         let code = unsafe {
             zstd_sys::ZSTD_seekable_logFrame(
@@ -351,10 +383,17 @@ impl FrameLog {
     ///
     /// Returns 0 if the entire table was written. Otherwise, it will be equal to the number
     /// of bytes left to write.
+    ///
+    /// Call this again while it has bytes left. Once it returned 0, the table
+    /// is out, and calling it again fails with a `stage_wrong` error: it would
+    /// write no bytes and report the whole table as written.
     pub fn write_seek_table<C: WriteBuf + ?Sized>(
         &mut self,
         output: &mut OutBuffer<'_, C>,
     ) -> SafeResult {
+        if self.1 == TableStage::Written {
+            return Err(STAGE_WRONG_ERROR);
+        }
         let mut output = output.wrap();
         // Safety: Just FFI
         let code = unsafe {
@@ -363,7 +402,15 @@ impl FrameLog {
                 ptr_mut(&mut output),
             )
         };
-        output.check(parse_code(code))
+        let res = output.check(parse_code(code));
+        // A call that wrote part of the table, or that failed after it, left
+        // zstd's write position inside the table: only the rest of it can
+        // follow those bytes.
+        self.1 = match res {
+            Ok(0) => TableStage::Written,
+            _ => TableStage::Writing,
+        };
+        res
     }
 }
 

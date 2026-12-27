@@ -118,6 +118,39 @@ impl<'a, R: BufRead> Decoder<'a, R> {
     /// Sets this `Decoder` to stop after the first frame.
     ///
     /// By default, it keeps concatenating frames until EOF is reached.
+    ///
+    /// The underlying reader may buffer bytes beyond the end of the frame.
+    /// After reading the decoder to EOF, call [`Self::finish()`] and continue
+    /// reading from the returned reader to preserve those bytes. To decode
+    /// another frame, pass that reader to [`Decoder::with_buffer()`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::io::{self, Read};
+    /// use zstd::stream::{copy_encode, read::Decoder};
+    ///
+    /// let mut input = Vec::new();
+    /// copy_encode(&b"first frame"[..], &mut input, 0)?;
+    /// copy_encode(&b"second frame"[..], &mut input, 0)?;
+    /// input.extend_from_slice(b"trailer");
+    ///
+    /// let mut first = Decoder::new(&input[..])?.single_frame();
+    /// let mut decoded = Vec::new();
+    /// first.read_to_end(&mut decoded)?;
+    /// assert_eq!(decoded, b"first frame");
+    ///
+    /// let mut second = Decoder::with_buffer(first.finish())?.single_frame();
+    /// decoded.clear();
+    /// second.read_to_end(&mut decoded)?;
+    /// assert_eq!(decoded, b"second frame");
+    ///
+    /// let mut reader = second.finish();
+    /// let mut trailer = Vec::new();
+    /// reader.read_to_end(&mut trailer)?;
+    /// assert_eq!(trailer, b"trailer");
+    /// # Ok::<(), io::Error>(())
+    /// ```
     #[must_use]
     pub fn single_frame(mut self) -> Self {
         self.reader.set_single_frame();

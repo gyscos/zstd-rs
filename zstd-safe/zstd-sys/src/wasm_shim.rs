@@ -11,6 +11,15 @@ use core::ffi::{c_int, c_void};
 /// as the `ZSTD_customMem` allocator in `zstd-safe`.
 const HEADER: usize = 16;
 
+/// `qsort()` hands the comparator pointers to the items it is sorting, and
+/// zstd reads them as the type its array holds: the one call in the library
+/// sorts `U32`s, and `COVER_strict_cmp()` in `lib/dictBuilder/cover.c`
+/// dereferences both pointers as `U32 const *`. So they have to stay as
+/// aligned as the array they come from. `[u8; N]` is 1-aligned, and Rust's
+/// sorts move items through a temporary of the item type's alignment and
+/// compare that, which left zstd loading a `U32` from a 1-aligned address.
+/// An integer of the item's width carries the alignment instead, so pick one
+/// by size.
 #[no_mangle]
 pub unsafe extern "C" fn rust_zstd_wasm_shim_qsort(
     base: *mut c_void,
@@ -20,26 +29,35 @@ pub unsafe extern "C" fn rust_zstd_wasm_shim_qsort(
 ) {
     unsafe {
         match size {
-            1 => qsort::<1>(base, n_items, compar),
-            2 => qsort::<2>(base, n_items, compar),
-            4 => qsort::<4>(base, n_items, compar),
-            8 => qsort::<8>(base, n_items, compar),
-            16 => qsort::<16>(base, n_items, compar),
+            1 => qsort::<u8>(base, n_items, compar),
+            2 => qsort::<u16>(base, n_items, compar),
+            4 => qsort::<u32>(base, n_items, compar),
+            8 => qsort::<u64>(base, n_items, compar),
+            16 => qsort::<u128>(base, n_items, compar),
             _ => panic!("Unsupported qsort item size"),
         }
     }
 }
 
-unsafe fn qsort<const N: usize>(
+/// Sorts the `n_items` items of type `T` at `base` with `compar`.
+///
+/// # Safety
+///
+/// `base` must point at `n_items` initialized `T`, which a C array of items
+/// `size_of::<T>()` bytes wide is: `T` has no stricter alignment than the
+/// one `malloc` guarantees for an item that size.
+unsafe fn qsort<T>(
     base: *mut c_void,
     n_items: usize,
     compar: extern "C" fn(*const c_void, *const c_void) -> c_int,
 ) {
-    let base: &mut [[u8; N]] =
-        core::slice::from_raw_parts_mut(base as *mut [u8; N], n_items);
+    let base: &mut [T] =
+        core::slice::from_raw_parts_mut(base as *mut T, n_items);
     base.sort_unstable_by(|a, b| {
-        match compar(a.as_ptr() as *const c_void, b.as_ptr() as *const c_void)
-        {
+        match compar(
+            a as *const T as *const c_void,
+            b as *const T as *const c_void,
+        ) {
             ..=-1 => core::cmp::Ordering::Less,
             0 => core::cmp::Ordering::Equal,
             1.. => core::cmp::Ordering::Greater,

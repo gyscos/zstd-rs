@@ -11,15 +11,11 @@ use core::ffi::{c_int, c_void};
 /// as the `ZSTD_customMem` allocator in `zstd-safe`.
 const HEADER: usize = 16;
 
-/// `qsort()` hands the comparator pointers to the items it is sorting, and
-/// zstd reads them as the type its array holds: the one call in the library
-/// sorts `U32`s, and `COVER_strict_cmp()` in `lib/dictBuilder/cover.c`
-/// dereferences both pointers as `U32 const *`. So they have to stay as
-/// aligned as the array they come from. `[u8; N]` is 1-aligned, and Rust's
-/// sorts move items through a temporary of the item type's alignment and
-/// compare that, which left zstd loading a `U32` from a 1-aligned address.
-/// An integer of the item's width carries the alignment instead, so pick one
-/// by size.
+/// Sorts items that are as aligned as an integer of their size.
+///
+/// The comparator reads the items through the pointers it receives, and
+/// Rust's sorts may pass it a temporary copy: the item type has to carry the
+/// alignment. zstd only sorts `U32`s, in `lib/dictBuilder/cover.c`.
 #[no_mangle]
 pub unsafe extern "C" fn rust_zstd_wasm_shim_qsort(
     base: *mut c_void,
@@ -43,9 +39,7 @@ pub unsafe extern "C" fn rust_zstd_wasm_shim_qsort(
 ///
 /// # Safety
 ///
-/// `base` must point at `n_items` initialized `T`, which a C array of items
-/// `size_of::<T>()` bytes wide is: `T` has no stricter alignment than the
-/// one `malloc` guarantees for an item that size.
+/// `base` must be aligned for `T`, and point at `n_items` initialized `T`.
 unsafe fn qsort<T>(
     base: *mut c_void,
     n_items: usize,

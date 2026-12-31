@@ -302,7 +302,7 @@ impl Drop for SeekableCStream {
 ///   fragment of an entry rather than a table.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum TableStage {
-    /// Taking frames: the table has not been written yet.
+    /// Taking frames: no byte of the table has been written yet.
     Logging,
     /// `write_seek_table()` has data left to write.
     Writing,
@@ -317,7 +317,7 @@ enum TableStage {
 /// afterward into a seekable archive.
 ///
 /// A log writes its table once: it takes frames until `write_seek_table()`
-/// starts, and another archive needs another log.
+/// writes the first bytes, and another archive needs another log.
 pub struct FrameLog(NonNull<zstd_sys::ZSTD_frameLog>, TableStage);
 
 // Safety: as for `SeekableCStream` - owned, not thread-bound, and only mutated
@@ -356,8 +356,8 @@ impl FrameLog {
     /// `checksum_flag == true`, it should be the least significant 32 bits of the XXH64
     /// hash of the uncompressed data.
     ///
-    /// Fails with a `stage_wrong` error once `write_seek_table()` started: the
-    /// table cannot describe a frame logged after it.
+    /// Fails with a `stage_wrong` error once `write_seek_table()` wrote some of
+    /// the table, which cannot describe a frame logged after that.
     pub fn log_frame(
         &mut self,
         compressed_size: u32,
@@ -384,9 +384,13 @@ impl FrameLog {
     /// Returns 0 if the entire table was written. Otherwise, it will be equal to the number
     /// of bytes left to write.
     ///
-    /// Call this again while it has bytes left. Once it returned 0, the table
-    /// is out, and calling it again fails with a `stage_wrong` error: it would
-    /// write no bytes and report the whole table as written.
+    /// Call this again while it has bytes left. Before the first byte is
+    /// written, a call with no room in `output` only returns the size of the
+    /// table, and the log still takes frames.
+    ///
+    /// Once it returned 0, the table is out, and calling it again fails with a
+    /// `stage_wrong` error: it would write no bytes and report the whole table
+    /// as written.
     pub fn write_seek_table<C: WriteBuf + ?Sized>(
         &mut self,
         output: &mut OutBuffer<'_, C>,
@@ -394,6 +398,7 @@ impl FrameLog {
         if self.1 == TableStage::Written {
             return Err(STAGE_WRONG_ERROR);
         }
+        let start = output.pos();
         let mut output = output.wrap();
         // Safety: Just FFI
         let code = unsafe {
@@ -408,6 +413,7 @@ impl FrameLog {
         // follow those bytes.
         self.1 = match res {
             Ok(0) => TableStage::Written,
+            Ok(_) if output.pos == start => self.1,
             _ => TableStage::Writing,
         };
         res

@@ -859,7 +859,7 @@ fn test_frame_log_writes_its_table_once() {
         .unwrap();
 
     // Write the table a few bytes at a time, as the method documents. No
-    // frame may be logged from the first call on.
+    // frame may be logged once the first bytes are written.
     let mut table = std::vec![0u8; 512];
     let mut pos = 0;
     loop {
@@ -900,6 +900,29 @@ fn test_frame_log_writes_its_table_once() {
     let mut output = OutBuffer::around(&mut second[..]);
     assert_eq!(other.write_seek_table(&mut output), Ok(0));
     assert_eq!(output.as_slice(), &table[..written]);
+}
+
+/// Without room for the table, `write_seek_table()` only tells its size.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_frame_log_takes_frames_after_a_size_query() {
+    use crate::seekable::FrameLog;
+    use crate::OutBuffer;
+
+    let mut log = FrameLog::create(false);
+    log.log_frame(10, 20, None).unwrap();
+    let mut empty = [0u8; 0];
+    let mut output = OutBuffer::around(&mut empty[..]);
+    let one_frame = log.write_seek_table(&mut output).unwrap();
+
+    log.log_frame(30, 40, None).unwrap();
+    let two_frames = log.write_seek_table(&mut output).unwrap();
+    assert!(two_frames > one_frame);
+
+    let mut table = [0u8; 512];
+    let mut output = OutBuffer::around(&mut table[..]);
+    assert_eq!(log.write_seek_table(&mut output), Ok(0));
+    assert_eq!(output.pos(), two_frames);
 }
 
 /// Input given while a frame or the archive is still being flushed would land

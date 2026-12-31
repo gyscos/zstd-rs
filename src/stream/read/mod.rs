@@ -124,6 +124,10 @@ impl<'a, R: BufRead> Decoder<'a, R> {
     /// reading from the returned reader to preserve those bytes. To decode
     /// another frame, pass that reader to [`Decoder::with_buffer()`].
     ///
+    /// To read frames until the end of the input, stop when
+    /// [`BufRead::fill_buf()`] returns an empty slice: a decoder that starts
+    /// there fails with an "incomplete frame" error.
+    ///
     /// # Example
     ///
     /// ```

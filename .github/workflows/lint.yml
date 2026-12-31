@@ -47,3 +47,44 @@ jobs:
       run: |
         cargo fmt --check --manifest-path bench/Cargo.toml
         cargo clippy --manifest-path bench/Cargo.toml --all-targets -- -D warnings
+
+  # The minimum Rust version of the published crates (`rust-version`).
+  msrv:
+
+    runs-on: self-hosted
+    env:
+      MSRV: "1.64"
+
+    steps:
+    - name: Minimum Rust version, with the wasm target
+      run: rustup toolchain install $MSRV --profile minimal --target wasm32-unknown-unknown
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    # The dev-dependencies raise shared dependencies (libc) to versions that
+    # need a newer compiler. Users of the crate do not get them.
+    - name: Remove the dev-dependencies of zstd
+      run: sed -i '/^\[dev-dependencies\]/,/^$/d' Cargo.toml
+    # The old Cargo would pick the latest dependencies, which it cannot build.
+    - name: Pick dependencies that support the minimum Rust version
+      run: |
+        cargo generate-lockfile
+        cargo generate-lockfile --manifest-path zstd-safe/Cargo.toml
+      env:
+        CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+
+    - name: Check zstd
+      run: |
+        cargo +$MSRV check
+        cargo +$MSRV check --features experimental,zstdmt
+        cargo +$MSRV check --features with-rust-allocator,zstdmt
+    - name: Check zstd-safe
+      run: |
+        cargo +$MSRV check --manifest-path zstd-safe/Cargo.toml --no-default-features
+        cargo +$MSRV check --manifest-path zstd-safe/Cargo.toml --features seekable
+        cargo +$MSRV check --manifest-path zstd-safe/Cargo.toml --features std,experimental,seekable,zdict_builder
+    - name: Check for wasm
+      run: |
+        cargo +$MSRV check --target wasm32-unknown-unknown
+        cargo +$MSRV check --manifest-path zstd-safe/Cargo.toml --features seekable --target wasm32-unknown-unknown

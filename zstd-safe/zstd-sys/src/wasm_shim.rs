@@ -48,14 +48,11 @@ unsafe fn qsort<T>(
     let base: &mut [T] =
         core::slice::from_raw_parts_mut(base as *mut T, n_items);
     base.sort_unstable_by(|a, b| {
-        match compar(
+        compar(
             a as *const T as *const c_void,
             b as *const T as *const c_void,
-        ) {
-            ..=-1 => core::cmp::Ordering::Less,
-            0 => core::cmp::Ordering::Equal,
-            1.. => core::cmp::Ordering::Greater,
-        }
+        )
+        .cmp(&0)
     });
 }
 

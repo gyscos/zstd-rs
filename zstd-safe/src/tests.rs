@@ -2092,6 +2092,205 @@ fn test_shared_thread_pool() {
     check_round_trip(&mut cctx, &input, &words(64 << 10, 4));
 }
 
+/// Gives all of `input` to the frame in progress, and checks after each call
+/// that the context keeps reporting `size`, to several threads at once.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+fn feed_and_check_size(
+    cctx: &mut zstd_safe::CCtx<'_>,
+    output: &mut zstd_safe::OutBuffer<'_, Vec<u8>>,
+    input: &[u8],
+    size: usize,
+) {
+    use zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_continue;
+
+    for chunk in input.chunks(128 << 10) {
+        let mut chunk = zstd_safe::InBuffer::around(chunk);
+        while chunk.pos() < chunk.src.len() {
+            cctx.compress_stream2(output, &mut chunk, ZSTD_e_continue)
+                .unwrap();
+            let cctx = &*cctx;
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        for _ in 0..20 {
+                            assert_eq!(cctx.sizeof(), size);
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// zstd cannot measure a context while its workers resize their own: until
+/// they are done, `sizeof()` returns the size from before they started.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_sizeof_while_workers_run() {
+    use zstd_safe::{CCtx, CDict, CParameter, OutBuffer, ResetDirective};
+
+    let input = words(4 << 20, 2);
+    let dictionary = words(64 << 10, 1);
+    let cdict = CDict::create(&dictionary, 1);
+    let set_dictionary: [fn(&mut CCtx<'static>, &[u8], &CDict<'static>); 3] = [
+        |_, _, _| (),
+        |cctx, dictionary, _| {
+            cctx.load_dictionary(dictionary).unwrap();
+        },
+        |cctx, _, cdict| {
+            cctx.ref_cdict(cdict).unwrap();
+        },
+    ];
+    for set_dictionary in set_dictionary {
+        let mut cctx = CCtx::create();
+        cctx.set_parameter(CParameter::CompressionLevel(1)).unwrap();
+        cctx.set_parameter(CParameter::NbWorkers(4)).unwrap();
+        cctx.set_parameter(CParameter::JobSize(512 << 10)).unwrap();
+        set_dictionary(&mut cctx, &dictionary, &cdict);
+        let mut compressed =
+            Vec::with_capacity(2 * zstd_safe::compress_bound(input.len()));
+        let mut output = OutBuffer::around(&mut compressed);
+
+        // The context has not allocated anything for the workers yet.
+        let fresh = cctx.sizeof();
+        feed_and_check_size(&mut cctx, &mut output, &input, fresh);
+        // The workers are done once everything is flushed.
+        while cctx.flush_stream(&mut output).unwrap() != 0 {}
+        let flushed = cctx.sizeof();
+        assert!(flushed > fresh);
+        feed_and_check_size(&mut cctx, &mut output, &input, flushed);
+        while cctx.end_stream(&mut output).unwrap() != 0 {}
+        let ended = cctx.sizeof();
+        assert!(ended > fresh);
+
+        // The next frame, which is then abandoned. Its level needs larger
+        // tables.
+        let mut output = OutBuffer::around(&mut compressed);
+        cctx.set_parameter(CParameter::CompressionLevel(5)).unwrap();
+        cctx.set_parameter(CParameter::JobSize(1 << 20)).unwrap();
+        feed_and_check_size(&mut cctx, &mut output, &input, ended);
+        cctx.reset(ResetDirective::SessionOnly).unwrap();
+        assert!(cctx.sizeof() > ended);
+    }
+}
+
+/// A `compress2()` call that runs out of room can return with its workers
+/// still running.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_sizeof_after_compress2_left_workers_running() {
+    use zstd_safe::{CCtx, CParameter};
+
+    let input = words(8 << 20, 2);
+    let mut cctx = CCtx::create();
+    cctx.set_parameter(CParameter::NbWorkers(4)).unwrap();
+    let fresh = cctx.sizeof();
+    cctx.compress2(&mut [0u8; 64][..], &input).unwrap_err();
+    for _ in 0..1000 {
+        assert_eq!(cctx.sizeof(), fresh);
+    }
+    cctx.wait_for_workers().unwrap();
+    assert!(cctx.sizeof() > fresh);
+}
+
+/// Even a pledged frame below the 512 KiB `ZSTDMT_JOBSIZE_MIN` default stays
+/// on the snapshot until flushed or ended, in case the linked zstd was built
+/// with a smaller job-size floor.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_sizeof_during_short_mt_frame() {
+    use zstd_safe::{
+        zstd_sys::ZSTD_EndDirective::ZSTD_e_continue, CCtx, CParameter,
+        InBuffer, OutBuffer,
+    };
+
+    let input = words(256 << 10, 2);
+    let mut cctx = CCtx::create();
+    cctx.set_parameter(CParameter::NbWorkers(2)).unwrap();
+    cctx.set_pledged_src_size(Some(input.len() as u64)).unwrap();
+    let fresh = cctx.sizeof();
+
+    let mut compressed =
+        Vec::with_capacity(2 * zstd_safe::compress_bound(input.len()));
+    let mut output = OutBuffer::around(&mut compressed);
+    let mut chunk = InBuffer::around(&input[..64 << 10]);
+    cctx.compress_stream2(&mut output, &mut chunk, ZSTD_e_continue)
+        .unwrap();
+    assert!(cctx.3.running);
+    assert_eq!(cctx.sizeof(), fresh);
+
+    while cctx.flush_stream(&mut output).unwrap() != 0 {}
+    assert!(!cctx.3.running);
+    let mut rest = InBuffer::around(&input[64 << 10..]);
+    while rest.pos() < rest.src.len() {
+        cctx.compress_stream2(&mut output, &mut rest, ZSTD_e_continue)
+            .unwrap();
+    }
+    while cctx.end_stream(&mut output).unwrap() != 0 {}
+    assert!(!cctx.3.running);
+}
+
+/// Two contexts sharing a `ThreadPool` must not race when one resizes
+/// `NbWorkers` while the other compresses and measures `sizeof()`.
+#[cfg(all(feature = "std", feature = "experimental", feature = "zstdmt"))]
+#[test]
+fn test_sizeof_with_shared_thread_pool() {
+    use zstd_safe::{
+        zstd_sys::ZSTD_EndDirective::ZSTD_e_continue, CCtx, CParameter,
+        InBuffer, OutBuffer, ThreadPool,
+    };
+
+    let pool = ThreadPool::new(2);
+    let input = words(1 << 20, 2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut a = CCtx::create();
+            a.ref_thread_pool(&pool).unwrap();
+            let mut dst =
+                Vec::with_capacity(2 * zstd_safe::compress_bound(input.len()));
+            for workers in [1, 4, 2, 4, 1, 4] {
+                dst.clear();
+                a.set_parameter(CParameter::NbWorkers(workers)).unwrap();
+                a.compress2(&mut dst, &input).unwrap();
+            }
+        });
+        scope.spawn(|| {
+            let mut b = CCtx::create();
+            let before_pool = b.sizeof();
+            b.ref_thread_pool(&pool).unwrap();
+            if cfg!(feature = "rust-backend")
+                || zstd_safe::version_number() < 10_600
+            {
+                assert!(b.3.size_frozen);
+                assert_eq!(b.sizeof(), before_pool);
+            }
+            b.set_parameter(CParameter::NbWorkers(2)).unwrap();
+            let mut dst =
+                Vec::with_capacity(2 * zstd_safe::compress_bound(input.len()));
+            for _ in 0..4 {
+                dst.clear();
+                let mut output = OutBuffer::around(&mut dst);
+                for chunk in input.chunks(128 << 10) {
+                    let mut src = InBuffer::around(chunk);
+                    while src.pos() < src.src.len() {
+                        b.compress_stream2(
+                            &mut output,
+                            &mut src,
+                            ZSTD_e_continue,
+                        )
+                        .unwrap();
+                        let _ = b.sizeof();
+                    }
+                }
+                while b.end_stream(&mut output).unwrap() != 0 {}
+                let _ = b.sizeof();
+            }
+            b.disable_thread_pool().unwrap();
+            let _ = b.sizeof();
+        });
+    });
+}
+
 /// Waiting for the workers needs an output buffer of its own, which zstd
 /// refuses with `StableOutBuffer`.
 #[cfg(all(feature = "experimental", feature = "zstdmt"))]

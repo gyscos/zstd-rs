@@ -386,6 +386,8 @@ impl<'a, W: Write> Encoder<'a, W> {
     /// Do not write more data after calling `try_finish`, even if it failed:
     /// call it again instead. Once the end of the frame is being written,
     /// `write` returns an error.
+    // The error is large because it gives the encoder back.
+    #[allow(clippy::result_large_err)]
     pub fn try_finish(mut self) -> Result<W, (Self, io::Error)> {
         match self.writer.finish() {
             // Return the writer, because why not

@@ -84,8 +84,8 @@ pub type SafeResult = Result<usize, ErrorCode>;
 
 /// The error code zstd itself returns when an allocation fails
 /// (`-ZSTD_error_memory_allocation` as a `size_t`), for the places where a
-/// context is allocated on the Rust side of a call.
-#[cfg(feature = "with-rust-allocator")]
+/// context is allocated on the Rust side of a call, or to detect a failed
+/// `ZSTDMT_resize()`.
 const MEMORY_ALLOCATION_ERROR: ErrorCode =
     (zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation as usize)
         .wrapping_neg();
@@ -403,6 +403,23 @@ struct Workers {
     /// The `pending` frame may have handed jobs to the worker threads: it
     /// took some input, and is not `short`.
     jobs: bool,
+    /// Worker jobs may still be running for the `pending` frame: the last
+    /// streaming call with `requested` workers was not a flush that waited
+    /// for them all.
+    running: bool,
+    /// `ZSTD_sizeof_CCtx()` can no longer be called safely on this context:
+    /// either a `ZSTDMT_resize()` allocation failure may have left a pool
+    /// null inside `mtctx` (`ZSTDMT_sizeof_*Pool()` does not check for null),
+    /// or zstd older than 1.6.0 may resize a shared `ThreadPool` from another
+    /// context without locking `POOL_sizeof()`.
+    size_frozen: bool,
+    /// The size of the context before the call that left jobs `running`, or
+    /// before `size_frozen` was set.
+    ///
+    /// zstd sizes the workers' own contexts without waiting for the jobs that
+    /// resize them, so `CCtx::sizeof()` answers this while `running` or
+    /// `size_frozen`.
+    idle_size: usize,
     /// The `pending` frame was pledged a size, is not `short`, and has not
     /// taken any input yet: ending it now is an error, which zstd
     /// up to 1.5.7 would only find in the empty job it hands to a worker, see
@@ -714,6 +731,7 @@ impl<'a> CCtx<'a> {
                     size: src.len(),
                     pos: 0,
                 };
+                self.3.idle_size = self.sizeof();
                 let raw = parse_code(zstd_sys::ZSTD_compressStream2(
                     self.0.as_ptr(),
                     &mut output,
@@ -1646,6 +1664,8 @@ impl<'a> CCtx<'a> {
             // is compressed on the calling thread, and any other is `unfed`.
             return Some(Ok(0));
         }
+        // This call may hand out jobs. (No change if some are running.)
+        self.3.idle_size = self.sizeof();
         None
     }
 
@@ -1714,7 +1734,7 @@ impl<'a> CCtx<'a> {
         taken: usize,
         pledge: Pledge,
     ) {
-        use zstd_sys::ZSTD_EndDirective::ZSTD_e_end;
+        use zstd_sys::ZSTD_EndDirective::{ZSTD_e_end, ZSTD_e_flush};
         // From here on, frames are tracked even when they run on the calling
         // thread: `NbWorkers` may only change between frames.
         if !self.3.pending {
@@ -1729,6 +1749,19 @@ impl<'a> CCtx<'a> {
         }
         self.3.unfed &= taken == 0;
         self.3.jobs |= self.3.requested && taken > 0 && !self.3.short;
+        // A flush only returns 0 once every job is done. Do not gate this on
+        // `self.3.short`: `ZSTDMT_JOBSIZE_MIN` can be overridden below 512 KiB
+        // when zstd is built, so any frame that took input with `requested`
+        // workers may hand out jobs.
+        let fed = self.3.running || (self.3.requested && taken > 0);
+        let flushed = end_op == ZSTD_e_flush && res == Ok(0);
+        self.3.running = fed && !flushed;
+        // Starting a multithreaded frame can call `ZSTDMT_resize()`, which on
+        // allocation failure frees an old pool and leaves a null pointer in
+        // `mtctx` that `ZSTDMT_sizeof_*Pool()` dereferences unchecked.
+        if self.3.requested && res == Err(MEMORY_ALLOCATION_ERROR) {
+            self.3.size_frozen = true;
+        }
         match res {
             Ok(0) if end_op == ZSTD_e_end => self.end_frame(),
             // A frame on the calling thread is over as soon as its end is
@@ -1755,7 +1788,10 @@ impl<'a> CCtx<'a> {
             // was, with its jobs possibly still running. Ask zstd here too:
             // the frame stays in progress (and poisoned), for the next reset
             // to wait for it, see `drain()`.
-            Err(_) if self.3.jobs && !self.between_frames() => {
+            Err(_)
+                if (self.3.jobs || self.3.running)
+                    && !self.between_frames() =>
+            {
                 self.3.pending = true;
             }
             // When a job failed, zstd waited for the others and reset the
@@ -1795,6 +1831,7 @@ impl<'a> CCtx<'a> {
         self.3.last = false;
         self.3.short = false;
         self.3.jobs = false;
+        self.3.running = false;
         self.3.unfed = false;
         self.3.frame_borrows = false;
     }
@@ -1956,8 +1993,28 @@ impl<'a> CCtx<'a> {
     /// Returns the size currently used by this context.
     ///
     /// This may change over time.
+    ///
+    /// With `CParameter::NbWorkers`, zstd cannot measure the context while
+    /// worker threads may be running. Until the frame ends, is abandoned, or
+    /// is flushed (`Ok(0)` from [`CCtx::flush_stream()`] or
+    /// [`CCtx::compress_stream2()`] with `ZSTD_e_flush`), this returns the
+    /// size from before its jobs started. During the context's first
+    /// multithreaded frame, that leaves out what the workers allocate, which
+    /// is most of the memory.
+    ///
+    /// This also stays on the last safe snapshot after a multithreaded
+    /// allocation failure (where zstd may leave an internal pool null), and
+    /// after [`CCtx::ref_thread_pool()`] on `rust-backend` or zstd older than
+    /// 1.6.0 (where another context sharing the pool may resize it without
+    /// locking `POOL_sizeof()`).
     pub fn sizeof(&self) -> usize {
-        // Safety: Just FFI
+        if self.3.running || self.3.size_frozen {
+            return self.3.idle_size;
+        }
+        // Safety: Just FFI. No worker is running, no `ZSTDMT_resize()` OOM
+        // left a null pool, and on `rust-backend` or zstd < 1.6.0 no shared
+        // thread pool is referenced, so nothing writes to or null-dereferences
+        // what this reads.
         unsafe { zstd_sys::ZSTD_sizeof_CCtx(self.0.as_ptr()) }
     }
 
@@ -2358,9 +2415,27 @@ impl<'a> CCtx<'a> {
         'b: 'a,
     {
         self.end_blocks();
-        parse_code(unsafe {
+        // `rust-backend` and zstd older than 1.6.0 resize a shared pool when
+        // `NbWorkers` changes, writing `threadCapacity` without locking
+        // `POOL_sizeof()`, and `disable_thread_pool()` keeps any `mtctx` that
+        // already references it. Capture the size before attaching the pool
+        // and stop asking zstd once it accepts the pool.
+        let snapshot =
+            if cfg!(feature = "rust-backend") || version_number() < 10_600 {
+                Some(self.sizeof())
+            } else {
+                None
+            };
+        let res = parse_code(unsafe {
             zstd_sys::ZSTD_CCtx_refThreadPool(self.0.as_ptr(), pool.0.as_ptr())
-        })
+        });
+        if let Some(size) = snapshot {
+            if res.is_ok() {
+                self.3.idle_size = size;
+                self.3.size_frozen = true;
+            }
+        }
+        res
     }
 
     /// Return to using a private thread pool for this context.
@@ -2404,7 +2479,11 @@ impl<'a> Drop for CCtx<'a> {
 // no thread-local state for it, so it can be moved between threads.
 unsafe impl Send for CCtx<'_> {}
 // Safety: every method that mutates the context takes `&mut self`, so a shared
-// `&CCtx` only ever reads. There is no interior mutability to race on.
+// `&CCtx` only ever reads. Worker threads do write while it is shared:
+// `get_frame_progression()` reads what they share under each job's lock, and
+// `sizeof()` does not ask zstd while workers may be running, after an MT
+// allocation failure, or after attaching a shared pool on `rust-backend` or
+// zstd < 1.6.0.
 unsafe impl Sync for CCtx<'_> {}
 
 /// Converts a zstd-owned C string to a `str`.

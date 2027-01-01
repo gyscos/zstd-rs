@@ -4785,7 +4785,7 @@ pub fn get_block_size(cctx: &CCtx) -> usize {
 pub fn decompress_bound(data: &[u8]) -> Result<u64, ErrorCode> {
     let bound =
         unsafe { zstd_sys::ZSTD_decompressBound(ptr_void(data), data.len()) };
-    if is_error(bound as usize) {
+    if bound == CONTENTSIZE_ERROR {
         Err(bound as usize)
     } else {
         Ok(bound)

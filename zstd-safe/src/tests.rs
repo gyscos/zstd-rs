@@ -324,6 +324,17 @@ fn test_upper_bound() {
 
 #[cfg(feature = "experimental")]
 #[test]
+fn test_large_decompress_bound() {
+    // The bound uses the eight-byte content size without decoding the block.
+    let mut frame = *b"\x28\xb5\x2f\xfd\xc0\x38________\x01\x00\x00";
+    for size in [u32::MAX as u64 - 1, u64::MAX - 2] {
+        frame[6..14].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(zstd_safe::decompress_bound(&frame), Ok(size));
+    }
+}
+
+#[cfg(feature = "experimental")]
+#[test]
 fn test_stable_in_buffer_cannot_be_enabled() {
     use zstd_safe::CParameter::StableInBuffer;
 

@@ -3149,6 +3149,37 @@ fn test_compress2_that_panics_early_abandons_the_frame() {
     check_round_trip(&mut cctx, &input, &words(64 << 10, 4));
 }
 
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[test]
+fn test_owner_dropped_on_borrow_panic() {
+    use self::std::{panic::catch_unwind, sync::Arc};
+
+    struct PanicsOnAsRef;
+    impl AsRef<[u8]> for PanicsOnAsRef {
+        fn as_ref(&self) -> &[u8] {
+            panic!("borrowing the bytes");
+        }
+    }
+
+    let bytes = Arc::new(PanicsOnAsRef);
+    let owner = Arc::clone(&bytes);
+    assert!(catch_unwind(move || zstd_safe::Owner::new(owner)).is_err());
+    assert_eq!(Arc::strong_count(&bytes), 1);
+}
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[test]
+fn test_owner_keeps_bytes_until_drop() {
+    use self::std::sync::Arc;
+
+    let bytes: Arc<[u8]> = Arc::from(INPUT);
+    let (owner, ptr, len) = zstd_safe::Owner::new(Arc::clone(&bytes));
+    assert_eq!((ptr, len), (bytes.as_ptr(), bytes.len()));
+    assert_eq!(Arc::strong_count(&bytes), 2);
+    drop(owner);
+    assert_eq!(Arc::strong_count(&bytes), 1);
+}
+
 /// Bytes whose owner panics when dropped, after freeing them.
 #[cfg(all(feature = "std", feature = "zstdmt"))]
 struct PanicsOnDrop(Vec<u8>);

@@ -3100,21 +3100,21 @@ impl Owner {
         P: core::ops::Deref + Send + Sync + 'static,
         P::Target: AsRef<[u8]>,
     {
-        let owner: *mut P =
-            alloc::boxed::Box::into_raw(alloc::boxed::Box::new(owner));
-        // Safety: `owner` is valid, and only ever read from now on.
-        let bytes: &[u8] = unsafe { (**owner).as_ref() };
-        let (ptr, len) = (bytes.as_ptr(), bytes.len());
-        let owner: *mut (dyn Send + Sync) = owner;
-        // Safety: from a `Box`, so not null.
-        (Owner(unsafe { NonNull::new_unchecked(owner) }), ptr, len)
+        use alloc::boxed::Box;
+
+        let ptr = NonNull::from(Box::leak(Box::new(owner)));
+        // Take ownership before calling either Deref or AsRef: both can panic.
+        let guard = Owner(ptr);
+        // Safety: the guard owns the allocation and only reads it until drop.
+        let bytes: &[u8] = unsafe { ptr.as_ref() }.deref().as_ref();
+        (guard, bytes.as_ptr(), bytes.len())
     }
 }
 
 #[cfg(feature = "alloc")]
 impl Drop for Owner {
     fn drop(&mut self) {
-        // Safety: made by `Box::into_raw`, and only read since.
+        // Safety: made by `Box::leak`, only read since, and reclaimed once.
         drop(unsafe { alloc::boxed::Box::from_raw(self.0.as_ptr()) });
     }
 }

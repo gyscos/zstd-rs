@@ -364,6 +364,26 @@ mod tests {
     }
 
     #[test]
+    fn test_flush_decoder() {
+        use crate::stream::raw::Decoder;
+
+        let input = b"AbcdefghAbcdefgh.";
+        let compressed = crate::encode_all(&input[..], 1).unwrap();
+        let mut reader = Reader::new(&compressed[..], Decoder::new().unwrap());
+        // Leave decoded data in the operation.
+        reader.read_exact(&mut [0]).unwrap();
+
+        assert_eq!(
+            reader.flush(&mut []).unwrap_err().kind(),
+            std::io::ErrorKind::WriteZero
+        );
+        let mut output = [0; 32];
+        let n = reader.flush(&mut output).unwrap();
+        assert_eq!(&output[..n], &input[1..]);
+        assert_eq!(reader.flush(&mut output).unwrap(), 0);
+    }
+
+    #[test]
     fn test_noop_read_to_end_appends_across_chunks() {
         use crate::stream::raw::NoOp;
 

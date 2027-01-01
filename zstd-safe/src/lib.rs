@@ -343,7 +343,8 @@ impl Poison {
 /// its block session.
 #[derive(Clone, Copy, Debug, Default)]
 struct Workers {
-    /// `NbWorkers` was ever set to a non-zero value, see `guard_own_tables`.
+    /// `NbWorkers` was ever set to a non-zero value, see `guard_own_tables`
+    /// and `pool_changed`.
     ever: bool,
     /// The `NbWorkers` set with `set_parameter`, as zstd clamped it (0: none).
     ///
@@ -417,6 +418,13 @@ struct Workers {
     /// yet: ending it now is an error, which zstd up to 1.5.7 may only find
     /// in the empty job it hands to a worker, see `before_stream`.
     unfed: bool,
+    /// The thread pool was changed after `NbWorkers` was set, and no call has
+    /// started a frame successfully since.
+    ///
+    /// From 1.6.0 on, zstd then frees its multithreading state, but keeps the
+    /// parameters of the last frame. If that frame had workers,
+    /// `ZSTD_getFrameProgression()` would dereference a null pointer.
+    pool_changed: bool,
     /// A call failed in the `pending` frame, and left zstd in it. zstd must
     /// not be given another streaming call before a reset, see `drain()`.
     failed: bool,
@@ -618,6 +626,7 @@ impl<'a> CCtx<'a> {
     /// Called as soon as zstd returns, inside the closure given to
     /// `write_from`: that is the caller's code, which may panic afterwards.
     fn finish_one_shot(&mut self, res: SafeResult) -> SafeResult {
+        self.3.pool_changed &= res.is_err();
         self.reset(ResetDirective::SessionOnly).and(res)
     }
 
@@ -699,6 +708,7 @@ impl<'a> CCtx<'a> {
                     // for an explicit reset.
                     self.3.pledge = Pledge::Unknown;
                     self.3.prefix_borrowed &= res.is_err();
+                    self.3.pool_changed &= res.is_err();
                     self.2.clear();
                     self.2.record(res)
                 })
@@ -1719,6 +1729,7 @@ impl<'a> CCtx<'a> {
         // zstd started a frame by now, which consumed the prefix, if any. (A
         // failed call may not have: the prefix then stays counted.)
         self.3.prefix_borrowed &= res.is_err();
+        self.3.pool_changed &= res.is_err();
         // A pledged size is for the frame this call started or continued.
         let pledge = core::mem::take(&mut self.3.pledge);
         if self.3.count != 0 {
@@ -2274,6 +2285,11 @@ impl<'a> CCtx<'a> {
     /// header.
     ///
     /// If the actual data given to compress has a different size, an error will be returned.
+    ///
+    /// This has no effect on a frame that is given whole in one call: zstd
+    /// uses the actual size of its input. Such a frame comes from
+    /// [`CCtx::compress2()`], or starts with `ZSTD_e_end` or
+    /// [`CCtx::end_stream()`].
     pub fn set_pledged_src_size(
         &mut self,
         pledged_src_size: Option<u64>,
@@ -2466,6 +2482,7 @@ impl<'a> CCtx<'a> {
                 self.3.size_frozen = true;
             }
         }
+        self.3.pool_changed |= res.is_ok() && self.3.ever;
         res
     }
 
@@ -2477,18 +2494,39 @@ impl<'a> CCtx<'a> {
     )]
     pub fn disable_thread_pool(&mut self) -> SafeResult {
         self.end_blocks();
-        parse_code(unsafe {
+        let res = parse_code(unsafe {
             zstd_sys::ZSTD_CCtx_refThreadPool(
                 self.0.as_ptr(),
                 core::ptr::null_mut(),
             )
-        })
+        });
+        self.3.pool_changed |= res.is_ok() && self.3.ever;
+        res
     }
 
+    /// Returns how much input the frame in progress has consumed, and how
+    /// much output it has produced.
+    ///
+    /// Between frames, this is about the last one. If `NbWorkers` was ever
+    /// set, every field is 0 after `ref_thread_pool()` or
+    /// `disable_thread_pool()`, until a call starts a frame successfully.
+    ///
+    /// Wraps the `ZSTD_getFrameProgression()` function.
     #[cfg(feature = "experimental")]
     #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "experimental")))]
     pub fn get_frame_progression(&self) -> FrameProgression {
-        // Safety: Just FFI
+        if self.3.pool_changed {
+            return FrameProgression {
+                ingested: 0,
+                consumed: 0,
+                produced: 0,
+                flushed: 0,
+                currentJobID: 0,
+                nbActiveWorkers: 0,
+            };
+        }
+        // Safety: Just FFI. zstd has the multithreading state of the last
+        // frame, if that one had workers, see `Workers::pool_changed`.
         unsafe { zstd_sys::ZSTD_getFrameProgression(self.0.as_ptr()) }
     }
 }

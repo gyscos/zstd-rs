@@ -2109,6 +2109,60 @@ fn test_shared_thread_pool() {
     check_round_trip(&mut cctx, &input, &words(64 << 10, 4));
 }
 
+/// Changing the thread pool after a multithreaded frame makes zstd 1.6.0 free
+/// what it would read the progression of that frame from.
+#[cfg(all(feature = "std", feature = "experimental", feature = "zstdmt"))]
+#[test]
+fn test_frame_progression_after_changing_the_thread_pool() {
+    use zstd_safe::{CCtx, CParameter, SafeResult, ThreadPool};
+
+    type Change = for<'a> fn(&mut CCtx<'a>, &'a ThreadPool) -> SafeResult;
+    let changes: [Change; 2] = [
+        |cctx, pool| cctx.ref_thread_pool(pool),
+        |cctx, _| cctx.disable_thread_pool(),
+    ];
+    type Compress = fn(&mut CCtx<'_>, &mut Vec<u8>, &[u8]) -> SafeResult;
+    let frames: [Compress; 3] = [
+        |cctx, dst, src| cctx.compress2(dst, src),
+        |cctx, dst, src| cctx.compress(dst, src, 1),
+        |cctx, dst, src| {
+            cctx.set_parameter(CParameter::NbWorkers(0)).unwrap();
+            cctx.compress2(dst, src)
+        },
+    ];
+
+    let input = words(4 << 20, 2);
+    let size = input.len() as u64;
+    let mut buffer =
+        Vec::with_capacity(zstd_safe::compress_bound(input.len()));
+    let pools = [ThreadPool::new(2), ThreadPool::new(2)];
+    for change in changes {
+        for frame in frames {
+            let mut cctx = CCtx::create();
+            cctx.ref_thread_pool(&pools[0]).unwrap();
+            cctx.set_parameter(CParameter::NbWorkers(2)).unwrap();
+            cctx.compress2(&mut buffer, &input).unwrap();
+            assert_eq!(cctx.get_frame_progression().consumed, size);
+
+            change(&mut cctx, &pools[1]).unwrap();
+            assert_eq!(cctx.get_frame_progression().consumed, 0);
+            // This starts no frame.
+            cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
+            assert_eq!(cctx.get_frame_progression().consumed, 0);
+
+            buffer.clear();
+            frame(&mut cctx, &mut buffer, &input).unwrap();
+            assert_eq!(cctx.get_frame_progression().consumed, size);
+        }
+
+        // Without workers, zstd keeps what it knows about the last frame.
+        let mut cctx = CCtx::create();
+        cctx.compress2(&mut buffer, &input).unwrap();
+        change(&mut cctx, &pools[1]).unwrap();
+        assert_eq!(cctx.get_frame_progression().consumed, size);
+    }
+}
+
 /// Gives all of `input` to the frame in progress, and checks after each call
 /// that the context keeps reporting `size`, to several threads at once.
 #[cfg(all(feature = "std", feature = "zstdmt"))]

@@ -78,18 +78,43 @@ impl<R, D> Reader<R, D> {
     ///
     /// For encoders, this ensures all input consumed so far is compressed.
     ///
-    /// For decoders, `output` must not be empty: they cannot tell whether
-    /// anything is left without room to write it, so they always report more.
+    /// For decoders, `output` must not be empty before the end of the input:
+    /// they cannot tell whether anything is left without room to write it, so
+    /// they report more.
+    ///
+    /// Once a read has reached the end of the input, this writes the end of
+    /// the stream, and fails like a read if the input stops inside a frame.
     pub fn flush(&mut self, output: &mut [u8]) -> io::Result<usize>
     where
         D: Operation,
     {
         let mut dst = OutBuffer::around(output);
-        let remaining = self.operation.flush(&mut dst)?;
+        let remaining = match self.state {
+            State::Reading => self.operation.flush(&mut dst)?,
+            // The end of the stream is all that is left to flush, and only
+            // `finish()` can tell when it is complete.
+            State::PastEof => self.finish(&mut dst)?,
+            State::Finished => 0,
+        };
         if remaining != 0 && dst.pos() == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
         Ok(dst.pos())
+    }
+
+    /// Writes the end of the stream to `output`, and returns a hint of what
+    /// remains to be written. At 0, the stream is complete.
+    fn finish(&mut self, output: &mut OutBuffer<'_, [u8]>) -> io::Result<usize>
+    where
+        D: Operation,
+    {
+        let hint = self.operation.finish(output, self.finished_frame)?;
+        if hint == 0 {
+            // This indicates that the footer is complete.
+            // This is the only way to terminate the stream cleanly.
+            self.state = State::Finished;
+        }
+        Ok(hint)
     }
 }
 
@@ -323,15 +348,7 @@ where
 
                     // Phase 2: flush out the operation's buffer
                     // Keep calling `finish()` until the buffer is empty.
-                    let hint = self
-                        .operation
-                        .finish(&mut dst, self.finished_frame)?;
-                    // eprintln!("Hint: {} ; Output: {:?}", hint, dst);
-                    if hint == 0 {
-                        // This indicates that the footer is complete.
-                        // This is the only way to terminate the stream cleanly.
-                        self.state = State::Finished;
-                    }
+                    self.finish(&mut dst)?;
 
                     return Ok(dst.pos());
                 }
@@ -381,6 +398,26 @@ mod tests {
         let n = reader.flush(&mut output).unwrap();
         assert_eq!(&output[..n], &input[1..]);
         assert_eq!(reader.flush(&mut output).unwrap(), 0);
+
+        // After the end, nothing is left to flush, even without room for it.
+        assert_eq!(reader.read(&mut output).unwrap(), 0);
+        assert_eq!(reader.flush(&mut []).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_flush_truncated_decoder() {
+        use crate::stream::raw::Decoder;
+
+        let compressed = crate::encode_all(&b"Abcdefgh"[..], 1).unwrap();
+        let truncated = &compressed[..compressed.len() - 1];
+        let mut reader = Reader::new(truncated, Decoder::new().unwrap());
+        reader.read_to_end(&mut Vec::new()).unwrap_err();
+
+        // The flush must not report a clean end either.
+        assert_eq!(
+            reader.flush(&mut [0; 32]).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

@@ -64,6 +64,48 @@ fn test_encoder_flush() {
     assert_eq!(crate::decode_all(&compressed[..]).unwrap(), input);
 }
 
+#[test]
+fn test_encoder_flush_after_input_eof() {
+    let input = b"Abcdefghabcdefgh";
+    check_flush_after_input_eof(Encoder::new(&input[..], 1).unwrap(), input);
+}
+
+#[cfg(feature = "zstdmt")]
+#[test]
+fn test_encoder_flush_after_input_eof_with_workers() {
+    let input = b"Abcdefghabcdefgh";
+    let mut encoder = Encoder::new(&input[..], 1).unwrap();
+    encoder.multithread(2).unwrap();
+    check_flush_after_input_eof(encoder, input);
+}
+
+fn check_flush_after_input_eof<R: std::io::BufRead>(
+    mut encoder: Encoder<'_, R>,
+    input: &[u8],
+) {
+    // The source ends before this read has any output: the frame is then
+    // being ended, with most of it still to write.
+    let mut compressed = vec![0];
+    encoder.read_exact(&mut compressed).unwrap();
+
+    // Flush in two parts, to stop in the middle of the end of the frame.
+    let mut buf = [0; 64];
+    assert_eq!(encoder.flush(&mut buf[..1]).unwrap(), 1);
+    compressed.push(buf[0]);
+    let n = encoder.flush(&mut buf).unwrap();
+    assert!(n > 0);
+    compressed.extend_from_slice(&buf[..n]);
+    assert_eq!(encoder.flush(&mut buf).unwrap(), 0);
+
+    // The flush wrote the end of the frame: no second frame follows.
+    assert_eq!(encoder.read(&mut buf).unwrap(), 0);
+    assert_eq!(
+        zstd_safe::find_frame_compressed_size(&compressed).unwrap(),
+        compressed.len()
+    );
+    assert_eq!(crate::decode_all(&compressed[..]).unwrap(), input);
+}
+
 #[cfg(feature = "zstdmt")]
 #[test]
 fn test_encoder_flush_with_workers() {

@@ -399,7 +399,8 @@ impl<'a, R: BufRead> Encoder<'a, R> {
 
     /// Flush any internal buffer.
     ///
-    /// This ensures all input consumed so far is compressed.
+    /// This ensures all input consumed so far is compressed. Once a read has
+    /// reached the end of the input, this also writes the end of the frame.
     ///
     /// Since it prevents bundling currently buffered data with future input,
     /// it may affect compression ratio.

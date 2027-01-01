@@ -77,6 +77,9 @@ impl<R, D> Reader<R, D> {
     /// but writes nothing.
     ///
     /// For encoders, this ensures all input consumed so far is compressed.
+    ///
+    /// For decoders, `output` must not be empty: they cannot tell whether
+    /// anything is left without room to write it, so they always report more.
     pub fn flush(&mut self, output: &mut [u8]) -> io::Result<usize>
     where
         D: Operation,

@@ -64,6 +64,37 @@ fn test_encoder_flush() {
     assert_eq!(crate::decode_all(&compressed[..]).unwrap(), input);
 }
 
+#[cfg(feature = "zstdmt")]
+#[test]
+fn test_encoder_flush_with_workers() {
+    use std::io::Write;
+
+    // The source never ends: how much the first read takes from it depends on
+    // the workers, but it cannot reach the end of the frame.
+    let source = std::io::repeat(7).take(u64::MAX);
+    let mut encoder = Encoder::new(source, 1).unwrap();
+    encoder.multithread(2).unwrap();
+    let mut compressed = vec![0];
+    encoder.read_exact(&mut compressed).unwrap();
+    let source = encoder.get_ref();
+    let unread = source.get_ref().limit() + source.buffer().len() as u64;
+    let consumed = (u64::MAX - unread) as usize;
+
+    let mut buf = [0; 7];
+    loop {
+        let n = encoder.flush(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        compressed.extend_from_slice(&buf[..n]);
+    }
+
+    let mut decoder = crate::stream::write::Decoder::new(Vec::new()).unwrap();
+    decoder.write_all(&compressed).unwrap();
+    decoder.flush().unwrap();
+    assert!(decoder.into_inner() == vec![7; consumed]);
+}
+
 #[test]
 fn test_read_to_end_over_several_blocks() {
     // The `NoOp` test in `zio::reader` covers the buffer bookkeeping on its

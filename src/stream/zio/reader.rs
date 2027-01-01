@@ -72,14 +72,21 @@ impl<R, D> Reader<R, D> {
         self.reader
     }
 
-    /// Flush any internal buffer.
+    /// Flush any internal buffer, returning the number of bytes written to
+    /// `output`. Returns `WriteZero` if the operation reports more to flush
+    /// but writes nothing.
     ///
     /// For encoders, this ensures all input consumed so far is compressed.
     pub fn flush(&mut self, output: &mut [u8]) -> io::Result<usize>
     where
         D: Operation,
     {
-        self.operation.flush(&mut OutBuffer::around(output))
+        let mut dst = OutBuffer::around(output);
+        let remaining = self.operation.flush(&mut dst)?;
+        if remaining != 0 && dst.pos() == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(dst.pos())
     }
 }
 

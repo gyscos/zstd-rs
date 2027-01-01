@@ -406,6 +406,7 @@ impl<'a, R: BufRead> Encoder<'a, R> {
     ///
     /// * Returns the number of bytes written to `out`.
     /// * Returns `Ok(0)` when everything has been flushed.
+    /// * Returns a `WriteZero` error if `out` is empty and output is pending.
     pub fn flush(&mut self, out: &mut [u8]) -> io::Result<usize> {
         self.reader.flush(out)
     }

@@ -27,6 +27,31 @@ fn test_cycle() {
 }
 
 #[test]
+fn test_encoder_flush() {
+    let input = b"Abcdefghabcdefgh";
+    let mut encoder = Encoder::new(&input[..], 1).unwrap();
+    // Leave all but the first byte of the frame buffered.
+    let mut compressed = vec![0];
+    encoder.read_exact(&mut compressed).unwrap();
+
+    let mut buf = [0; 1024];
+    assert_eq!(encoder.flush(&mut buf[..1]).unwrap(), 1);
+    compressed.push(buf[0]);
+    assert_eq!(
+        encoder.flush(&mut []).unwrap_err().kind(),
+        std::io::ErrorKind::WriteZero
+    );
+    let n = encoder.flush(&mut buf).unwrap();
+    assert!(n > 0);
+    compressed.extend_from_slice(&buf[..n]);
+    assert_eq!(encoder.flush(&mut buf).unwrap(), 0);
+    assert_eq!(encoder.flush(&mut []).unwrap(), 0);
+
+    encoder.read_to_end(&mut compressed).unwrap();
+    assert_eq!(crate::decode_all(&compressed[..]).unwrap(), input);
+}
+
+#[test]
 fn test_read_to_end_over_several_blocks() {
     // The `NoOp` test in `zio::reader` covers the buffer bookkeeping on its
     // own. This puts real block boundaries under it, which is what the

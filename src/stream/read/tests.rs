@@ -28,13 +28,17 @@ fn test_cycle() {
 
 #[test]
 fn test_encoder_flush() {
-    let input = b"Abcdefghabcdefgh";
-    let mut encoder = Encoder::new(&input[..], 1).unwrap();
-    // Leave all but the first byte of the frame buffered.
+    use std::io::Write;
+
+    let input = b"Abcdefghabcdefgh".repeat(20_000);
+    let mut encoder = Encoder::with_buffer(&input[..], 1).unwrap();
+    // Leave output buffered with more input still to read.
     let mut compressed = vec![0];
     encoder.read_exact(&mut compressed).unwrap();
+    let consumed = input.len() - encoder.get_ref().len();
+    assert!(consumed > 0 && consumed < input.len());
 
-    let mut buf = [0; 1024];
+    let mut buf = vec![0; Encoder::<&[u8]>::recommended_output_size()];
     assert_eq!(encoder.flush(&mut buf[..1]).unwrap(), 1);
     compressed.push(buf[0]);
     assert_eq!(
@@ -47,7 +51,16 @@ fn test_encoder_flush() {
     assert_eq!(encoder.flush(&mut buf).unwrap(), 0);
     assert_eq!(encoder.flush(&mut []).unwrap(), 0);
 
+    let mut decoder = crate::stream::write::Decoder::new(Vec::new()).unwrap();
+    decoder.write_all(&compressed).unwrap();
+    decoder.flush().unwrap();
+    assert_eq!(decoder.into_inner(), &input[..consumed]);
+
     encoder.read_to_end(&mut compressed).unwrap();
+    assert_eq!(
+        zstd_safe::find_frame_compressed_size(&compressed).unwrap(),
+        compressed.len()
+    );
     assert_eq!(crate::decode_all(&compressed[..]).unwrap(), input);
 }
 

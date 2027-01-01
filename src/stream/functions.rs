@@ -200,7 +200,11 @@ where
 {
     let mut encoder = Encoder::new(destination, level)?;
     encoder.set_pledged_src_size(Some(size))?;
-    io::copy(&mut source, &mut encoder)?;
+    if io::copy(&mut source, &mut encoder)? == 0 {
+        // Start the frame: one that is ended before it starts takes the size
+        // of its (empty) input, whatever was pledged.
+        let _ = encoder.write(&[])?;
+    }
     encoder.finish()?;
     Ok(())
 }

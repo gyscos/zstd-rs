@@ -402,6 +402,10 @@ fn test_compress_sized() {
     assert_eq!(super::decompressed_size(&frame), Some(data.len() as u64));
     assert_eq!(super::decode_all(&frame[..]).unwrap(), data);
 
+    let empty = super::compress_sized(&b""[..], 3, 0).unwrap();
+    assert_eq!(super::decompressed_size(&empty), Some(0));
+    assert_eq!(super::decode_all(&empty[..]).unwrap(), b"");
+
     // encode_all, for contrast, cannot record it for a long stream.
     let long = data.repeat(1 + (128 << 10) / data.len());
     let streamed = super::encode_all(&long[..], 3).unwrap();
@@ -469,6 +473,7 @@ fn test_compress_with_wrong_size() {
     // header lies about its contents.
     assert!(super::compress_sized(data, 3, data.len() as u64 + 1).is_err());
     assert!(super::compress_sized(data, 3, data.len() as u64 - 1).is_err());
+    assert!(super::compress_sized(&b""[..], 3, 100).is_err());
 }
 
 #[test]

@@ -1696,7 +1696,6 @@ fn test_empty_multithreaded_frame() {
 #[cfg(all(feature = "std", feature = "zstdmt"))]
 #[test]
 fn test_pledged_size_of_a_frame_started_without_input() {
-    use crate::Pledge;
     use zstd_safe::zstd_sys::ZSTD_EndDirective::{
         ZSTD_e_continue, ZSTD_e_end, ZSTD_e_flush,
     };
@@ -1728,15 +1727,12 @@ fn test_pledged_size_of_a_frame_started_without_input() {
                     code,
                     ZSTD_error_srcSize_wrong
                 ));
-                // With workers on a pledge too big for one job, ending the
-                // frame without input is refused before zstd sees it, so
-                // zstd is still in the frame: zstd up to 1.5.7 would hand an
-                // empty job to a worker.
-                let is_long = Pledge::of(pledged as u64) == Pledge::Long;
-                assert_eq!(
-                    cctx.3.pending,
-                    workers > 0 && given == 0 && is_long
-                );
+                // With workers, ending a frame that was pledged some input
+                // without any is refused before zstd sees it, so zstd is
+                // still in the frame: zstd up to 1.5.7 could hand an empty
+                // job to a worker, even for a short frame (that depends on
+                // how zstd was built).
+                assert_eq!(cctx.3.pending, workers > 0 && given == 0);
                 // The frame is lost, as it is without workers.
                 assert_eq!(cctx.end_stream(&mut output), Err(code));
                 cctx.reset(ResetDirective::SessionOnly).unwrap();
@@ -1765,6 +1761,27 @@ fn test_pledged_size_of_a_frame_started_without_input() {
                 assert!(decompressed == data[..size]);
             }
         }
+    }
+}
+
+/// zstd takes the size of a frame given whole from its input, whatever was
+/// pledged: an empty one that did not fit can still be completed.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_empty_frame_given_whole_ignores_the_pledge() {
+    use zstd_safe::{CCtx, CParameter, OutBuffer};
+
+    for workers in [0, 2] {
+        let mut cctx = CCtx::create();
+        cctx.set_parameter(CParameter::NbWorkers(workers)).unwrap();
+        cctx.set_pledged_src_size(Some(1000)).unwrap();
+        let mut full = OutBuffer::around(&mut [][..]);
+        assert!(cctx.end_stream(&mut full).unwrap() > 0);
+        let mut buffer = Vec::with_capacity(64);
+        let mut output = OutBuffer::around(&mut buffer);
+        assert_eq!(cctx.end_stream(&mut output), Ok(0));
+        let mut decompressed = Vec::with_capacity(16);
+        assert_eq!(zstd_safe::decompress(&mut decompressed, &buffer), Ok(0));
     }
 }
 
@@ -2193,9 +2210,9 @@ fn test_sizeof_after_compress2_left_workers_running() {
     assert!(cctx.sizeof() > fresh);
 }
 
-/// Even a pledged frame below the 512 KiB `ZSTDMT_JOBSIZE_MIN` default stays
-/// on the snapshot until flushed or ended, in case the linked zstd was built
-/// with a smaller job-size floor.
+/// Whether zstd hands out jobs for a short frame depends on how it was
+/// built (`ZSTDMT_JOBSIZE_MIN`), so its size is not measured before it is
+/// flushed or ended either.
 #[cfg(all(feature = "std", feature = "zstdmt"))]
 #[test]
 fn test_sizeof_during_short_mt_frame() {
@@ -2216,7 +2233,7 @@ fn test_sizeof_during_short_mt_frame() {
     let mut chunk = InBuffer::around(&input[..64 << 10]);
     cctx.compress_stream2(&mut output, &mut chunk, ZSTD_e_continue)
         .unwrap();
-    assert!(cctx.3.running);
+    assert!(cctx.3.jobs && cctx.3.running);
     assert_eq!(cctx.sizeof(), fresh);
 
     while cctx.flush_stream(&mut output).unwrap() != 0 {}
@@ -2968,7 +2985,7 @@ fn test_pledged_size_dropped_with_the_session() {
 
     let mut cctx = CCtx::create();
     cctx.set_pledged_src_size(Some(100)).unwrap();
-    assert_eq!(cctx.3.pledge, Pledge::Short);
+    assert_eq!(cctx.3.pledge, Pledge::NonEmpty);
     let mut buffer = Vec::with_capacity(1024);
     cctx.compress2(&mut buffer, INPUT).unwrap();
     assert_eq!(cctx.3.pledge, Pledge::Unknown);
@@ -3198,10 +3215,23 @@ fn test_init_src_size_pledges_a_short_frame() {
         .unwrap();
     // Less than what was pledged.
     cctx.end_stream(&mut output).unwrap_err();
-    assert!(!cctx.3.broken);
+    // Only a reset is allowed now, not another streaming call.
+    assert!(cctx.3.failed && !cctx.3.broken);
     cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
     buffer.clear();
     cctx.compress2(&mut buffer, INPUT).unwrap();
+
+    // More than what was pledged: zstd only finds it when the reset flushes
+    // what it buffered.
+    cctx.set_parameter(CParameter::WindowLog(10)).unwrap();
+    cctx.set_pledged_src_size(Some(2000)).unwrap();
+    let mut output = OutBuffer::around(&mut buffer);
+    let input = words(2030, 1);
+    let mut input = InBuffer::around(&input);
+    cctx.compress_stream(&mut output, &mut input).unwrap();
+    assert_eq!(input.pos(), 2030);
+    cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
+    assert!(!cctx.3.broken);
 }
 
 /// An `NbWorkers` that zstd clamps to none is taken wherever `NbWorkers(0)`

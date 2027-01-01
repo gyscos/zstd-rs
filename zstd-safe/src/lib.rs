@@ -124,11 +124,6 @@ const SRC_SIZE_WRONG_ERROR: ErrorCode =
     (zstd_sys::ZSTD_ErrorCode::ZSTD_error_srcSize_wrong as usize)
         .wrapping_neg();
 
-/// The largest frame zstd compresses on the calling thread when its size is
-/// known (`ZSTDMT_JOBSIZE_MIN` in zstd 1.5; older versions used larger
-/// values, which only makes this cautious).
-const ZSTDMT_JOBSIZE_MIN: usize = 512 << 10;
-
 /// Indicates an error happened when parsing the frame content size.
 ///
 /// The stream may be corrupted, or the given frame prefix was too small.
@@ -395,23 +390,21 @@ struct Workers {
     /// once the frame has started: one that starts with `ZSTD_e_end` takes
     /// the size of its input instead, see `before_stream`.
     pledge: Pledge,
-    /// The `pending` frame is known to be compressed on the calling thread:
-    /// its size is known (pledged, or given whole with `ZSTD_e_end`), and is
-    /// short (zstd hands out no jobs for a frame of at most
-    /// `ZSTDMT_JOBSIZE_MIN`).
-    short: bool,
     /// The `pending` frame may have handed jobs to the worker threads: it
-    /// took some input, and is not `short`.
+    /// took some input.
+    ///
+    /// zstd compresses a frame it knows to be short on the calling thread,
+    /// but what counts as short (`ZSTDMT_JOBSIZE_MIN`) is set when zstd is
+    /// built, so this does not guess.
     jobs: bool,
-    /// Worker jobs may still be running for the `pending` frame: the last
-    /// streaming call with `requested` workers was not a flush that waited
-    /// for them all.
+    /// Some of these `jobs` may still be running: the last streaming call
+    /// was not a flush that waited for them all.
     running: bool,
     /// `ZSTD_sizeof_CCtx()` can no longer be called safely on this context:
     /// either a `ZSTDMT_resize()` allocation failure may have left a pool
     /// null inside `mtctx` (`ZSTDMT_sizeof_*Pool()` does not check for null),
-    /// or zstd older than 1.6.0 may resize a shared `ThreadPool` from another
-    /// context without locking `POOL_sizeof()`.
+    /// or `rust-backend` or zstd older than 1.6.0 may resize a shared
+    /// `ThreadPool` from another context without locking `POOL_sizeof()`.
     size_frozen: bool,
     /// The size of the context before the call that left jobs `running`, or
     /// before `size_frozen` was set.
@@ -420,11 +413,13 @@ struct Workers {
     /// resize them, so `CCtx::sizeof()` answers this while `running` or
     /// `size_frozen`.
     idle_size: usize,
-    /// The `pending` frame was pledged a size, is not `short`, and has not
-    /// taken any input yet: ending it now is an error, which zstd
-    /// up to 1.5.7 would only find in the empty job it hands to a worker, see
-    /// `before_stream`.
+    /// The `pending` frame was pledged some input, and has not taken any
+    /// yet: ending it now is an error, which zstd up to 1.5.7 may only find
+    /// in the empty job it hands to a worker, see `before_stream`.
     unfed: bool,
+    /// A call failed in the `pending` frame, and left zstd in it. zstd must
+    /// not be given another streaming call before a reset, see `drain()`.
+    failed: bool,
     /// A job failed. zstd up to 1.5.7 can then keep a job it had prepared but
     /// not handed to a worker yet (`jobReady`), after clearing it: the next
     /// multithreaded frame hands that empty job to a worker, which crashes.
@@ -445,18 +440,18 @@ struct Workers {
 enum Pledge {
     #[default]
     Unknown,
-    /// At most `ZSTDMT_JOBSIZE_MIN`: the frame is `short`.
-    Short,
-    Long,
+    /// zstd compresses an empty frame on the calling thread.
+    Empty,
+    NonEmpty,
 }
 
 impl Pledge {
     /// The pledge of a known size.
     fn of(size: u64) -> Self {
-        if size <= ZSTDMT_JOBSIZE_MIN as u64 {
-            Pledge::Short
+        if size == 0 {
+            Pledge::Empty
         } else {
-            Pledge::Long
+            Pledge::NonEmpty
         }
     }
 }
@@ -1660,8 +1655,8 @@ impl<'a> CCtx<'a> {
             // the frame would have zstd take the size of its input in place
             // of the pledged one, and the frame would never be checked
             // against it. Such a frame starts now, as it does without
-            // workers. It cannot end with an empty job either: a short one
-            // is compressed on the calling thread, and any other is `unfed`.
+            // workers. It cannot end with an empty job either: unless it was
+            // pledged to be empty, it is `unfed`.
             return Some(Ok(0));
         }
         // This call may hand out jobs. (No change if some are running.)
@@ -1740,22 +1735,13 @@ impl<'a> CCtx<'a> {
         if !self.3.pending {
             // This call started the frame. Given whole, its size is the
             // input's, whatever was pledged.
-            self.3.short = if end_op == ZSTD_e_end {
-                given <= ZSTDMT_JOBSIZE_MIN
-            } else {
-                pledge == Pledge::Short
-            };
-            self.3.unfed = pledge != Pledge::Unknown && !self.3.short;
+            self.3.unfed = pledge == Pledge::NonEmpty && end_op != ZSTD_e_end;
         }
         self.3.unfed &= taken == 0;
-        self.3.jobs |= self.3.requested && taken > 0 && !self.3.short;
-        // A flush only returns 0 once every job is done. Do not gate this on
-        // `self.3.short`: `ZSTDMT_JOBSIZE_MIN` can be overridden below 512 KiB
-        // when zstd is built, so any frame that took input with `requested`
-        // workers may hand out jobs.
-        let fed = self.3.running || (self.3.requested && taken > 0);
+        self.3.jobs |= self.3.requested && taken > 0;
+        // A flush only returns 0 once every job is done.
         let flushed = end_op == ZSTD_e_flush && res == Ok(0);
-        self.3.running = fed && !flushed;
+        self.3.running = self.3.jobs && !flushed;
         // Starting a multithreaded frame can call `ZSTDMT_resize()`, which on
         // allocation failure frees an old pool and leaves a null pointer in
         // `mtctx` that `ZSTDMT_sizeof_*Pool()` dereferences unchecked.
@@ -1788,11 +1774,9 @@ impl<'a> CCtx<'a> {
             // was, with its jobs possibly still running. Ask zstd here too:
             // the frame stays in progress (and poisoned), for the next reset
             // to wait for it, see `drain()`.
-            Err(_)
-                if (self.3.jobs || self.3.running)
-                    && !self.between_frames() =>
-            {
+            Err(_) if self.3.jobs && !self.between_frames() => {
                 self.3.pending = true;
+                self.3.failed = true;
             }
             // When a job failed, zstd waited for the others and reset the
             // session (refused directives never get that far, nor does an
@@ -1829,10 +1813,10 @@ impl<'a> CCtx<'a> {
         self.3.pending = false;
         self.3.ended = false;
         self.3.last = false;
-        self.3.short = false;
         self.3.jobs = false;
         self.3.running = false;
         self.3.unfed = false;
+        self.3.failed = false;
         self.3.frame_borrows = false;
     }
 
@@ -1846,12 +1830,24 @@ impl<'a> CCtx<'a> {
     /// job: wasted work, but bounded by one job. Starting a new frame would
     /// avoid it, but zstd up to 1.5.7 can then hand that prepared job out
     /// after clearing it, and a worker crashes.
+    ///
+    /// After a call failed, zstd only takes a reset. That is enough if zstd
+    /// is still in the frame: up to 1.5.7, it failed on the calling thread
+    /// then, and from 1.6.0 on, a reset waits for the jobs.
     fn drain(&mut self) {
         if !self.3.pending {
             return;
         }
         // A frame on the calling thread has no jobs to wait for.
-        if self.3.requested {
+        if self.3.failed {
+            // Safety: Just FFI
+            unsafe {
+                zstd_sys::ZSTD_CCtx_reset(
+                    self.0.as_ptr(),
+                    ResetDirective::SessionOnly.as_sys(),
+                );
+            }
+        } else if self.3.requested {
             let _ = self.flush_to_scratch();
         }
         self.end_frame();
@@ -1884,9 +1880,10 @@ impl<'a> CCtx<'a> {
             match parse_code(code) {
                 Ok(0) => return Ok(()),
                 Ok(_) => continue,
-                // A job failed: see `track_frame`.
+                // A job failed if zstd reset the session: see `track_frame`.
+                // Otherwise, the frame had failed on the calling thread.
                 Err(code) => {
-                    self.3.broken |= self.3.jobs;
+                    self.3.broken |= self.3.jobs && self.between_frames();
                     return Err(code);
                 }
             }
@@ -1946,7 +1943,7 @@ impl<'a> CCtx<'a> {
     /// use the workers.
     ///
     /// zstd itself compresses a frame it knows to be short (512 KiB at
-    /// most) on the calling thread, which this does not tell.
+    /// most, by default) on the calling thread, which this does not tell.
     pub fn frame_workers(&self) -> u32 {
         let workers = if self.3.pending {
             self.3.requested

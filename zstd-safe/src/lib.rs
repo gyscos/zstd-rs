@@ -1797,7 +1797,8 @@ impl<'a> CCtx<'a> {
             // From 1.6.0 on, zstd refuses a source that does not match the
             // pledged size on the calling thread, before it hands the input
             // to a worker. No job failed then, and zstd left the frame as it
-            // was, with its jobs possibly still running. Ask zstd here too:
+            // was, with its jobs possibly still running. Any version does the
+            // same with a frame it runs on the calling thread. Ask zstd here:
             // the frame stays in progress (and poisoned), for the next reset
             // to wait for it, see `drain()`.
             Err(_) if self.3.jobs && !self.between_frames() => {
@@ -1865,7 +1866,6 @@ impl<'a> CCtx<'a> {
         if !self.3.pending {
             return;
         }
-        // A frame on the calling thread has no jobs to wait for.
         if self.3.failed {
             // Safety: Just FFI
             unsafe {
@@ -1875,6 +1875,7 @@ impl<'a> CCtx<'a> {
                 );
             }
         } else if self.3.requested {
+            // Otherwise, the frame has no jobs to wait for.
             let _ = self.flush_to_scratch();
         }
         self.end_frame();
@@ -2008,7 +2009,8 @@ impl<'a> CCtx<'a> {
     ///
     /// The same goes after zstd ran out of memory while starting a frame with
     /// another `NbWorkers` than before: it may not be able to use its workers
-    /// again.
+    /// again. zstd up to 1.5.7 and `rust-backend` also report a dictionary
+    /// they cannot read as running out of memory, with the same effect.
     ///
     /// Once a `ZSTD_e_end` call took all of its input, a frame takes no more:
     /// that is refused with a `stage_wrong` error too, instead of the worker

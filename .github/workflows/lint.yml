@@ -33,7 +33,7 @@ jobs:
     - name: Clippy with Rust allocator
       run: |
         cargo clippy --all-targets --features with-rust-allocator,zstdmt -- -D warnings
-        cargo clippy --manifest-path zstd-safe/Cargo.toml --all-targets --features std,with-rust-allocator -- -D warnings
+        cargo clippy --manifest-path zstd-safe/Cargo.toml --all-targets --features std,with-rust-allocator,zstdmt -- -D warnings
     - name: Clippy with the Rust backend
       run: cargo clippy --all-targets --features rust-backend,experimental,zstdmt -- -D warnings
     - name: Clippy zstd-safe

@@ -69,7 +69,13 @@ pub fn decode_all<R: io::Read>(source: R) -> io::Result<Vec<u8>> {
     // output can be sized before we start.
     let mut source =
         io::BufReader::with_capacity(zstd_safe::DCtx::in_size(), source);
-    let header = source.fill_buf()?;
+    let header = loop {
+        match source.fill_buf() {
+            Ok(header) => break header,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    };
     if header.is_empty() {
         // The source ended before its first byte. Past its end, a source
         // should not be read again (see `copy_encode`), and the decoder would

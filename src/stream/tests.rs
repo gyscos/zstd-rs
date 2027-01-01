@@ -175,6 +175,23 @@ fn test_incomplete_frame() {
 }
 
 #[test]
+fn test_decode_all_retries_interrupted_header_read() {
+    use partial_io::PartialRead;
+
+    let frame = encode_all(&b"hello"[..], 1).unwrap();
+    let interrupted = || PartialOp::Err(io::ErrorKind::Interrupted);
+    let source = PartialRead::new(&frame[..], [interrupted(), interrupted()]);
+    assert_eq!(decode_all(source).unwrap(), b"hello");
+
+    let ops = [interrupted(), PartialOp::Err(io::ErrorKind::WouldBlock)];
+    let source = PartialRead::new(&frame[..], ops);
+    assert_eq!(
+        decode_all(source).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn test_decode_all_reads_the_end_of_its_source_once() {
     use super::copy_decode;
 

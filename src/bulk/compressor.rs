@@ -217,12 +217,12 @@ impl<'a> Compressor<'a> {
         Ok(())
     }
 
-    /// Sets the expected size of the input.
+    /// Sets the expected size of the input of a frame that is streamed
+    /// through [`Compressor::context_mut()`].
     ///
-    /// This affects the compression effectiveness.
-    ///
-    /// It is an error to give an incorrect size (an error will be returned when closing the
-    /// stream if the size does not match what was pledged).
+    /// This has no effect on the other methods. They take their whole input
+    /// at once, so zstd uses its actual size and ignores the one set here.
+    /// They do not fail if the two are different.
     ///
     /// Giving a `None` size means the size is unknown (this is the default).
     pub fn set_pledged_src_size(

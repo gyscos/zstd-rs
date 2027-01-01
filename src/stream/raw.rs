@@ -257,6 +257,8 @@ impl Operation for Decoder<'_> {
 /// An in-memory encoder for streams of data.
 pub struct Encoder<'a> {
     context: MaybeOwnedCCtx<'a>,
+    /// Some input was pledged for the next frame, which has not started yet.
+    unstarted_pledge: bool,
 }
 
 impl Encoder<'static> {
@@ -279,6 +281,7 @@ impl Encoder<'static> {
 
         Ok(Encoder {
             context: MaybeOwnedCCtx::Owned(context),
+            unstarted_pledge: false,
         })
     }
 
@@ -303,6 +306,7 @@ impl Encoder<'static> {
 
         Ok(Encoder {
             context: MaybeOwnedCCtx::Owned(context),
+            unstarted_pledge: false,
         })
     }
 }
@@ -321,6 +325,7 @@ impl<'a> Encoder<'a> {
 
         Self {
             context: MaybeOwnedCCtx::Borrowed(context),
+            unstarted_pledge: false,
         }
     }
 
@@ -340,6 +345,7 @@ impl<'a> Encoder<'a> {
             .map_err(map_error_code)?;
         Ok(Encoder {
             context: MaybeOwnedCCtx::Owned(context),
+            unstarted_pledge: false,
         })
     }
 
@@ -368,6 +374,7 @@ impl<'a> Encoder<'a> {
 
         Ok(Encoder {
             context: MaybeOwnedCCtx::Owned(context),
+            unstarted_pledge: false,
         })
     }
 
@@ -402,6 +409,7 @@ impl<'a> Encoder<'a> {
             }
         }
         .map_err(map_error_code)?;
+        self.unstarted_pledge = pledged_src_size.unwrap_or(0) > 0;
         Ok(())
     }
 }
@@ -412,6 +420,7 @@ impl<'a> Operation for Encoder<'a> {
         input: &mut InBuffer<'_>,
         output: &mut OutBuffer<'_, C>,
     ) -> io::Result<usize> {
+        self.unstarted_pledge = false;
         match &mut self.context {
             MaybeOwnedCCtx::Owned(x) => x.compress_stream(output, input),
             MaybeOwnedCCtx::Borrowed(x) => x.compress_stream(output, input),
@@ -423,6 +432,7 @@ impl<'a> Operation for Encoder<'a> {
         &mut self,
         output: &mut OutBuffer<'_, C>,
     ) -> io::Result<usize> {
+        self.unstarted_pledge = false;
         match &mut self.context {
             MaybeOwnedCCtx::Owned(x) => x.flush_stream(output),
             MaybeOwnedCCtx::Borrowed(x) => x.flush_stream(output),
@@ -435,6 +445,11 @@ impl<'a> Operation for Encoder<'a> {
         output: &mut OutBuffer<'_, C>,
         _finished_frame: bool,
     ) -> io::Result<usize> {
+        if self.unstarted_pledge {
+            // Start the frame: one that is ended before it starts takes the
+            // size of its (empty) input, whatever was pledged.
+            self.run(&mut InBuffer::around(&[]), output)?;
+        }
         match &mut self.context {
             MaybeOwnedCCtx::Owned(x) => x.end_stream(output),
             MaybeOwnedCCtx::Borrowed(x) => x.end_stream(output),
@@ -443,6 +458,7 @@ impl<'a> Operation for Encoder<'a> {
     }
 
     fn reinit(&mut self) -> io::Result<()> {
+        self.unstarted_pledge = false;
         match &mut self.context {
             MaybeOwnedCCtx::Owned(x) => {
                 x.reset(zstd_safe::ResetDirective::SessionOnly)

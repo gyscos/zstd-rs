@@ -240,26 +240,40 @@ fn test_drop_unfinished_multithreaded_encoder() {
     }
 }
 
-/// A flush (or an empty write) before the first byte starts the frame: with
-/// or without worker threads, finishing it then reports that the pledged
-/// size was not met.
+/// Finishing a frame that was given no input reports that the pledged size
+/// was not met, with or without worker threads. It does not matter if a flush
+/// or an empty write started the frame.
 #[cfg(feature = "zstdmt")]
 #[test]
-fn test_pledged_size_checked_after_a_flush_without_input() {
+fn test_pledged_size_checked_without_input() {
+    type Start = fn(&mut Encoder<'_, Vec<u8>>);
+    let starts: [Start; 3] = [
+        |_| {},
+        |encoder| encoder.flush().unwrap(),
+        |encoder| assert_eq!(encoder.write(&[]).unwrap(), 0),
+    ];
     for workers in [0, 2] {
         for size in [1000, 1_000_000] {
-            for flush in [false, true] {
+            for start in starts {
                 let mut encoder = Encoder::new(Vec::new(), 3).unwrap();
                 encoder.multithread(workers).unwrap();
                 encoder.set_pledged_src_size(Some(size)).unwrap();
-                if flush {
-                    encoder.flush().unwrap();
-                } else {
-                    assert_eq!(encoder.write(&[]).unwrap(), 0);
-                }
+                start(&mut encoder);
                 encoder.finish().unwrap_err();
             }
         }
+    }
+}
+
+/// A frame without input is complete when none was pledged.
+#[test]
+fn test_empty_frame_without_a_pledge() {
+    for size in [None, Some(0)] {
+        let mut encoder = Encoder::new(Vec::new(), 3).unwrap();
+        encoder.set_pledged_src_size(Some(1000)).unwrap();
+        encoder.set_pledged_src_size(size).unwrap();
+        let frame = encoder.finish().unwrap();
+        assert_eq!(decode_all(&frame[..]).unwrap(), b"");
     }
 }
 

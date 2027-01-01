@@ -420,11 +420,18 @@ struct Workers {
     /// A call failed in the `pending` frame, and left zstd in it. zstd must
     /// not be given another streaming call before a reset, see `drain()`.
     failed: bool,
+    /// The `NbWorkers` zstd's multithreading state was made for, if any: 0 if
+    /// no frame asked for workers yet, `u32::MAX` if it is not known. zstd
+    /// resizes that state to start a multithreaded frame with another one.
+    made_for: u32,
     /// A job failed. zstd up to 1.5.7 can then keep a job it had prepared but
     /// not handed to a worker yet (`jobReady`), after clearing it: the next
     /// multithreaded frame hands that empty job to a worker, which crashes.
     /// That stays in the context's multithreading state, which only freeing
     /// the context frees, so no other multithreaded frame is started on it.
+    ///
+    /// Or `ZSTDMT_resize()` ran out of memory. It can then leave a null pool
+    /// in that same state, which the next multithreaded frame dereferences.
     broken: bool,
     /// `StableOutBuffer` is enabled. Draining needs an output buffer of its
     /// own, which zstd then refuses, so it is not allowed with workers.
@@ -1736,18 +1743,37 @@ impl<'a> CCtx<'a> {
             // This call started the frame. Given whole, its size is the
             // input's, whatever was pledged.
             self.3.unfed = pledge == Pledge::NonEmpty && end_op != ZSTD_e_end;
+            let size = match end_op {
+                ZSTD_e_end => Pledge::of(given as u64),
+                _ => pledge,
+            };
+            // An empty frame does not use the workers.
+            if self.3.requested && size != Pledge::Empty {
+                // zstd may have run out of memory in `ZSTDMT_resize()`, see
+                // `broken`. `ZSTDMT_sizeof_*Pool()` would dereference the
+                // null pool too.
+                if res == Err(MEMORY_ALLOCATION_ERROR)
+                    && self.3.made_for != 0
+                    && self.3.made_for != self.3.count
+                {
+                    self.3.broken = true;
+                    self.3.size_frozen = true;
+                }
+                // A frame of unknown size always uses the workers. Another
+                // one may not: zstd then keeps what it had.
+                let resized = size == Pledge::Unknown && res.is_ok();
+                if self.3.made_for == 0 || resized {
+                    self.3.made_for = self.3.count;
+                } else if self.3.made_for != self.3.count {
+                    self.3.made_for = u32::MAX;
+                }
+            }
         }
         self.3.unfed &= taken == 0;
         self.3.jobs |= self.3.requested && taken > 0;
         // A flush only returns 0 once every job is done.
         let flushed = end_op == ZSTD_e_flush && res == Ok(0);
         self.3.running = self.3.jobs && !flushed;
-        // Starting a multithreaded frame can call `ZSTDMT_resize()`, which on
-        // allocation failure frees an old pool and leaves a null pointer in
-        // `mtctx` that `ZSTDMT_sizeof_*Pool()` dereferences unchecked.
-        if self.3.requested && res == Err(MEMORY_ALLOCATION_ERROR) {
-            self.3.size_frozen = true;
-        }
         match res {
             Ok(0) if end_op == ZSTD_e_end => self.end_frame(),
             // A frame on the calling thread is over as soon as its end is
@@ -1832,8 +1858,9 @@ impl<'a> CCtx<'a> {
     /// after clearing it, and a worker crashes.
     ///
     /// After a call failed, zstd only takes a reset. That is enough if zstd
-    /// is still in the frame: up to 1.5.7, it failed on the calling thread
-    /// then, and from 1.6.0 on, a reset waits for the jobs.
+    /// is still in the frame. Before 1.6.0 (and with `rust-backend`), only
+    /// frames on the calling thread fail that way. From 1.6.0 on, others do
+    /// too, but a reset waits for their jobs.
     fn drain(&mut self) {
         if !self.3.pending {
             return;
@@ -1979,6 +2006,10 @@ impl<'a> CCtx<'a> {
     /// wrong size before any job fails: the frame is lost, and the context
     /// stays usable once it is reset.)
     ///
+    /// The same goes after zstd ran out of memory while starting a frame with
+    /// another `NbWorkers` than before: it may not be able to use its workers
+    /// again.
+    ///
     /// Once a `ZSTD_e_end` call took all of its input, a frame takes no more:
     /// that is refused with a `stage_wrong` error too, instead of the worker
     /// threads waiting forever for a job after the last one.
@@ -1999,11 +2030,12 @@ impl<'a> CCtx<'a> {
     /// multithreaded frame, that leaves out what the workers allocate, which
     /// is most of the memory.
     ///
-    /// This also stays on the last safe snapshot after a multithreaded
-    /// allocation failure (where zstd may leave an internal pool null), and
-    /// after [`CCtx::ref_thread_pool()`] on `rust-backend` or zstd older than
-    /// 1.6.0 (where another context sharing the pool may resize it without
-    /// locking `POOL_sizeof()`).
+    /// This also stays on the last safe snapshot after zstd ran out of memory
+    /// while starting a frame with another `NbWorkers` than before (where it
+    /// may leave an internal pool null), and after
+    /// [`CCtx::ref_thread_pool()`] on `rust-backend` or zstd older than 1.6.0
+    /// (where another context sharing the pool may resize it without locking
+    /// `POOL_sizeof()`).
     pub fn sizeof(&self) -> usize {
         if self.3.running || self.3.size_frozen {
             return self.3.idle_size;
@@ -2478,9 +2510,9 @@ unsafe impl Send for CCtx<'_> {}
 // Safety: every method that mutates the context takes `&mut self`, so a shared
 // `&CCtx` only ever reads. Worker threads do write while it is shared:
 // `get_frame_progression()` reads what they share under each job's lock, and
-// `sizeof()` does not ask zstd while workers may be running, after an MT
-// allocation failure, or after attaching a shared pool on `rust-backend` or
-// zstd < 1.6.0.
+// `sizeof()` does not ask zstd while workers may be running, after it may have
+// failed to resize its pools, or after attaching a shared pool on
+// `rust-backend` or zstd < 1.6.0.
 unsafe impl Sync for CCtx<'_> {}
 
 /// Converts a zstd-owned C string to a `str`.

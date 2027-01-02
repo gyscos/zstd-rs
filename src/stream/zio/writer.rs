@@ -135,7 +135,13 @@ where
 
             // We return here if zstd had a problem.
             // Could happen with invalid data, ...
-            let hint = hint?;
+            let hint = match hint {
+                Ok(hint) => hint,
+                Err(e) => {
+                    self.buffer.clear();
+                    return Err(e);
+                }
+            };
 
             if hint != 0 && self.buffer.is_empty() {
                 // This happens if we are decoding an incomplete frame.
@@ -279,7 +285,13 @@ where
             // );
 
             self.offset = 0;
-            let hint = hint?;
+            let hint = match hint {
+                Ok(hint) => hint,
+                Err(e) => {
+                    self.buffer.clear();
+                    return Err(e);
+                }
+            };
 
             if hint == 0 {
                 self.finished_frame = true;
@@ -312,7 +324,13 @@ where
             let hint = self.with_buffer(|dst, op| op.flush(dst));
 
             self.offset = 0;
-            let hint = hint?;
+            let hint = match hint {
+                Ok(hint) => hint,
+                Err(e) => {
+                    self.buffer.clear();
+                    return Err(e);
+                }
+            };
 
             finished = hint == 0;
         }
@@ -424,5 +442,62 @@ mod tests {
             writer.finish().unwrap();
         }
         assert_eq!(&output, input);
+    }
+
+    #[test]
+    fn test_operation_error_clears_output_buffer() {
+        use crate::stream::raw::{InBuffer, Operation, OutBuffer};
+        use std::io::{self, Write};
+
+        struct FailAfterWrite;
+        impl Operation for FailAfterWrite {
+            fn run<C: zstd_safe::WriteBuf + ?Sized>(
+                &mut self,
+                _input: &mut InBuffer<'_>,
+                output: &mut OutBuffer<'_, C>,
+            ) -> io::Result<usize> {
+                let _ = output.write_from_slice(b"bad-run");
+                Err(io::Error::new(io::ErrorKind::InvalidData, "run failed"))
+            }
+
+            fn flush<C: zstd_safe::WriteBuf + ?Sized>(
+                &mut self,
+                output: &mut OutBuffer<'_, C>,
+            ) -> io::Result<usize> {
+                let _ = output.write_from_slice(b"bad-flush");
+                Err(io::Error::new(io::ErrorKind::InvalidData, "flush failed"))
+            }
+
+            fn finish<C: zstd_safe::WriteBuf + ?Sized>(
+                &mut self,
+                output: &mut OutBuffer<'_, C>,
+                _finished_frame: bool,
+            ) -> io::Result<usize> {
+                let _ = output.write_from_slice(b"bad-finish");
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "finish failed",
+                ))
+            }
+        }
+
+        let mut output = Vec::new();
+        let mut writer = Writer::new(&mut output, FailAfterWrite);
+        assert_eq!(
+            writer.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(writer.buffer().is_empty());
+        assert_eq!(
+            writer.flush().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(writer.buffer().is_empty());
+        assert_eq!(
+            writer.finish().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(writer.buffer().is_empty());
+        assert!(writer.writer().is_empty());
     }
 }

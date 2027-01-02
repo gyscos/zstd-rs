@@ -135,13 +135,7 @@ where
 
             // We return here if zstd had a problem.
             // Could happen with invalid data, ...
-            let hint = match hint {
-                Ok(hint) => hint,
-                Err(e) => {
-                    self.buffer.clear();
-                    return Err(e);
-                }
-            };
+            let hint = hint?;
 
             if hint != 0 && self.buffer.is_empty() {
                 // This happens if we are decoding an incomplete frame.
@@ -161,14 +155,20 @@ where
     /// Run the given closure on `self.buffer`.
     ///
     /// The buffer will be cleared, and made available wrapped in an `OutBuffer`.
-    fn with_buffer<F, T>(&mut self, f: F) -> T
+    ///
+    /// If the closure returns an error, what it wrote is discarded.
+    fn with_buffer<F>(&mut self, f: F) -> io::Result<usize>
     where
-        F: FnOnce(&mut OutBuffer<'_, Vec<u8>>, &mut D) -> T,
+        F: FnOnce(&mut OutBuffer<'_, Vec<u8>>, &mut D) -> io::Result<usize>,
     {
         self.buffer.clear();
         let mut output = OutBuffer::around(&mut self.buffer);
         // eprintln!("Output: {:?}", output);
-        f(&mut output, &mut self.operation)
+        let result = f(&mut output, &mut self.operation);
+        if result.is_err() {
+            self.buffer.clear();
+        }
+        result
     }
 
     /// Attempt to write `self.buffer` to the wrapped writer.
@@ -285,13 +285,7 @@ where
             // );
 
             self.offset = 0;
-            let hint = match hint {
-                Ok(hint) => hint,
-                Err(e) => {
-                    self.buffer.clear();
-                    return Err(e);
-                }
-            };
+            let hint = hint?;
 
             if hint == 0 {
                 self.finished_frame = true;
@@ -324,13 +318,7 @@ where
             let hint = self.with_buffer(|dst, op| op.flush(dst));
 
             self.offset = 0;
-            let hint = match hint {
-                Ok(hint) => hint,
-                Err(e) => {
-                    self.buffer.clear();
-                    return Err(e);
-                }
-            };
+            let hint = hint?;
 
             finished = hint == 0;
         }

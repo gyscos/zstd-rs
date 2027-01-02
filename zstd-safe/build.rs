@@ -6,5 +6,7 @@ fn main() {
 
     if target_arch.starts_with("wasm") || target_os == "hermit" {
         println!("cargo:rustc-cfg=feature=\"std\"");
+        // rustc-cfg bypasses Cargo, so enable `std`'s `alloc` feature too.
+        println!("cargo:rustc-cfg=feature=\"alloc\"");
     }
 }

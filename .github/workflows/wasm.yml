@@ -27,6 +27,10 @@ jobs:
       run: cargo build --verbose --features thin --target wasm32-unknown-unknown
     - name: Build zstd-safe with feature seekable
       run: cargo build --verbose --manifest-path zstd-safe/Cargo.toml --features=seekable --target=wasm32-unknown-unknown
+    # On its own, because the zstd crate enables `std` and `alloc` through Cargo:
+    # its builds do not test the features that zstd-safe's build script enables.
+    - name: Check zstd-safe and its tests
+      run: cargo check --verbose --manifest-path zstd-safe/Cargo.toml --tests --target wasm32-unknown-unknown
 
   wasm64:
 
